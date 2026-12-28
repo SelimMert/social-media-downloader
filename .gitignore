@@ -1,0 +1,9 @@
+bin/
+obj/
+*.exe
+*.exe.config
+*.user
+*.suo
+.vs/
+settings.json
+history.json
