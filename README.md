@@ -35,3 +35,6 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 - Windows 10 / 11 (64-bit)
 - .NET Framework 4.7.2 veya üzeri (Windows 10/11'de yerleşik gelir)
 - İlk kurulum ve indirmeler için internet bağlantısı
+
+# Uygulama İçi Görseller
+<img width="1127" height="835" alt="image" src="https://github.com/user-attachments/assets/95f17eb4-bdff-4d05-ad44-a96e8691789a" />
