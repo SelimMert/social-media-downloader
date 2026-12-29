@@ -8,6 +8,9 @@ on:
       - 'android/**'
       - '.github/workflows/build-android.yml'
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -31,10 +34,19 @@ jobs:
         working-directory: android
         run: gradle assembleRelease --no-daemon
 
-      - name: Collect APKs
+      - name: Collect and rename APKs
         run: |
           mkdir -p dist-apk
-          cp android/app/build/outputs/apk/release/*.apk dist-apk/
+          for f in android/app/build/outputs/apk/release/*.apk; do
+            base=$(basename "$f")
+            case "$base" in
+              *arm64-v8a*) cp "$f" dist-apk/MedyaIndirici-arm64-v8a.apk ;;
+              *armeabi-v7a*) cp "$f" dist-apk/MedyaIndirici-armeabi-v7a.apk ;;
+              *x86_64*) cp "$f" dist-apk/MedyaIndirici-x86_64.apk ;;
+              *universal*) cp "$f" dist-apk/MedyaIndirici-universal.apk ;;
+              *) cp "$f" "dist-apk/$base" ;;
+            esac
+          done
           ls -lh dist-apk/
 
       - name: Upload APK artifacts
@@ -43,3 +55,21 @@ jobs:
           name: MedyaIndirici-Android-APK
           path: dist-apk/*.apk
           if-no-files-found: error
+
+      - name: Publish Android Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-android
+          name: "Medya İndirici Android v1.0.0"
+          make_latest: "false"
+          body: |
+            YouTube, Instagram, X (Twitter) ve TikTok için native **Kotlin + Jetpack Compose** Android uygulaması.
+
+            ### Hangi APK'yı indirmeliyim?
+            - **`MedyaIndirici-arm64-v8a.apk`** — Modern Android telefonların neredeyse tamamı (**önerilen**)
+            - **`MedyaIndirici-armeabi-v7a.apk`** — Eski 32-bit Android cihazlar
+            - **`MedyaIndirici-universal.apk`** — Cihaz mimarisinden emin değilseniz (tüm mimariler tek dosyada)
+            - **`MedyaIndirici-x86_64.apk`** — Android emülatörleri
+
+            > **Not:** APK dosyaları debug anahtarıyla imzalıdır; ilk kurulumda Android *"Bilinmeyen uygulama yükleme"* izni isteyebilir.
+          files: dist-apk/*.apk
