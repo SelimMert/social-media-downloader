@@ -20,21 +20,10 @@
 
 > **Not:** Uygulama kod imzalama sertifikası içermediği için Windows SmartScreen ilk açılışta *"Ek bilgi → Yine de çalıştır"* uyarısı gösterebilir.
 
-## Kaynaktan Derleme
-
-Windows üzerinde ek SDK gerektirmeden yerleşik `.NET Framework 4.x` `MSBuild` ile derleyebilirsiniz:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\build.ps1
-```
-
-Çıktı dosyası: `MedyaIndirici.exe`
-
-## Gereksinimler
-
-- Windows 10 / 11 (64-bit)
-- .NET Framework 4.7.2 veya üzeri (Windows 10/11'de yerleşik gelir)
-- İlk kurulum ve indirmeler için internet bağlantısı
 
 # Uygulama İçi Görseller
 <img width="1127" height="835" alt="image" src="https://github.com/user-attachments/assets/95f17eb4-bdff-4d05-ad44-a96e8691789a" />
+------------------------------
+------------------------------
+<img width="1128" height="836" alt="image" src="https://github.com/user-attachments/assets/fe4630d6-3c3a-49a8-a2db-7f8dc9f9f3db" />
+
