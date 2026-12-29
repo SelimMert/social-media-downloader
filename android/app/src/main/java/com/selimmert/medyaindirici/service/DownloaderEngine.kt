@@ -9,12 +9,15 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import com.selimmert.medyaindirici.data.AppSettings
+import com.selimmert.medyaindirici.data.AudioFormat
 import com.selimmert.medyaindirici.data.DownloadMode
 import com.selimmert.medyaindirici.data.DownloadProgress
+import com.selimmert.medyaindirici.data.FormatOption
 import com.selimmert.medyaindirici.data.HistoryItem
 import com.selimmert.medyaindirici.data.MediaPreview
 import com.selimmert.medyaindirici.data.PlatformType
 import com.selimmert.medyaindirici.data.UrlUtils
+import com.selimmert.medyaindirici.data.VideoFormat
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDL.CanceledException
 import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
@@ -86,19 +89,148 @@ class DownloaderEngine(
         val thumbnail = root.optString("thumbnail").takeIf { it.isNotBlank() }
             ?: firstEntry?.optString("thumbnail")?.takeIf { it.isNotBlank() }
 
+        val (videoOptions, audioOptions) = parseFormatOptions(
+            root = firstEntry ?: root,
+            preferredVideoFormat = settings.videoFormat
+        )
+
         return MediaPreview(
             url = url,
             title = title,
             uploader = uploader,
             durationSeconds = duration,
             thumbnailUrl = thumbnail,
-            platform = platform
+            platform = platform,
+            videoOptions = videoOptions,
+            audioOptions = audioOptions
+        )
+    }
+
+    private fun parseFormatOptions(
+        root: JSONObject,
+        preferredVideoFormat: VideoFormat
+    ): Pair<List<FormatOption>, List<FormatOption>> {
+        val formats = root.optJSONArray("formats")
+        val bestHeightSize = mutableMapOf<Int, Long>()
+        var bestAudioSize = 0L
+
+        if (formats != null) {
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val vcodec = f.optString("vcodec", "none")
+                val acodec = f.optString("acodec", "none")
+                val height = f.optInt("height", 0)
+                val size = f.optLong("filesize", 0L).takeIf { it > 0L }
+                    ?: f.optLong("filesize_approx", 0L)
+
+                if (vcodec != "none" && height >= 144) {
+                    val bucket = normalizeHeightBucket(height)
+                    val prev = bestHeightSize[bucket] ?: 0L
+                    if (size > prev) bestHeightSize[bucket] = size
+                } else if (acodec != "none" && vcodec == "none") {
+                    if (size > bestAudioSize) bestAudioSize = size
+                }
+            }
+        }
+
+        val videoOptions = if (bestHeightSize.isNotEmpty()) {
+            bestHeightSize.keys.sortedDescending().map { h ->
+                val rawVideoSize = bestHeightSize[h] ?: 0L
+                val estTotal = if (rawVideoSize > 0L) rawVideoSize + bestAudioSize else 0L
+                val badge = when {
+                    h >= 2160 -> "4K (${h}p)"
+                    h >= 1440 -> "2K (${h}p)"
+                    h >= 1080 -> "Full HD (${h}p)"
+                    h >= 720 -> "HD (${h}p)"
+                    else -> "${h}p"
+                }
+                FormatOption(
+                    id = "v_$h",
+                    isAudio = false,
+                    title = badge,
+                    subtitle = preferredVideoFormat.label,
+                    videoHeight = h,
+                    videoFormat = preferredVideoFormat,
+                    estimatedSizeBytes = estTotal
+                )
+            }
+        } else {
+            defaultVideoOptions(preferredVideoFormat)
+        }
+
+        val audioOptions = listOf(
+            FormatOption(
+                id = "a_mp3",
+                isAudio = true,
+                title = "MP3",
+                subtitle = "En iyi ses kalitesi",
+                audioFormat = AudioFormat.MP3,
+                estimatedSizeBytes = bestAudioSize
+            ),
+            FormatOption(
+                id = "a_m4a",
+                isAudio = true,
+                title = "M4A",
+                subtitle = "AAC yüksek uyumluluk",
+                audioFormat = AudioFormat.M4A,
+                estimatedSizeBytes = bestAudioSize
+            ),
+            FormatOption(
+                id = "a_opus",
+                isAudio = true,
+                title = "OPUS",
+                subtitle = "Küçük boyut, net ses",
+                audioFormat = AudioFormat.OPUS,
+                estimatedSizeBytes = bestAudioSize
+            ),
+            FormatOption(
+                id = "a_flac",
+                isAudio = true,
+                title = "FLAC",
+                subtitle = "Kayıpsız ses",
+                audioFormat = AudioFormat.FLAC,
+                estimatedSizeBytes = 0L
+            )
+        )
+
+        return videoOptions to audioOptions
+    }
+
+    private fun normalizeHeightBucket(height: Int): Int {
+        return when {
+            height >= 2000 -> 2160
+            height >= 1350 -> 1440
+            height >= 1000 -> 1080
+            height >= 680 -> 720
+            height >= 450 -> 480
+            height >= 330 -> 360
+            height >= 220 -> 240
+            else -> 144
+        }
+    }
+
+    fun defaultVideoOptions(preferredVideoFormat: VideoFormat): List<FormatOption> {
+        return listOf(
+            FormatOption("v_1080", false, "Full HD (1080p)", preferredVideoFormat.label, 1080, preferredVideoFormat),
+            FormatOption("v_720", false, "HD (720p)", preferredVideoFormat.label, 720, preferredVideoFormat),
+            FormatOption("v_480", false, "480p", preferredVideoFormat.label, 480, preferredVideoFormat),
+            FormatOption("v_360", false, "360p", preferredVideoFormat.label, 360, preferredVideoFormat)
+        )
+    }
+
+    fun defaultAudioOptions(): List<FormatOption> {
+        return listOf(
+            FormatOption("a_mp3", true, "MP3", "En iyi ses kalitesi", audioFormat = AudioFormat.MP3),
+            FormatOption("a_m4a", true, "M4A", "AAC yüksek uyumluluk", audioFormat = AudioFormat.M4A),
+            FormatOption("a_opus", true, "OPUS", "Küçük boyut, net ses", audioFormat = AudioFormat.OPUS),
+            FormatOption("a_flac", true, "FLAC", "Kayıpsız ses", audioFormat = AudioFormat.FLAC)
         )
     }
 
     fun download(
         rawUrl: String,
         settings: AppSettings,
+        selectedOption: FormatOption? = null,
         processId: String,
         knownTitle: String?,
         onProgress: (DownloadProgress) -> Unit
@@ -109,7 +241,25 @@ class DownloaderEngine(
         if (workDir.exists()) workDir.deleteRecursively()
         workDir.mkdirs()
 
-        val formatLabel = buildFormatLabel(settings)
+        val effectiveMode = if (selectedOption != null) {
+            if (selectedOption.isAudio) DownloadMode.AUDIO else DownloadMode.VIDEO
+        } else {
+            settings.mode
+        }
+        val effectiveAudioFormat = selectedOption?.audioFormat ?: settings.audioFormat
+        val effectiveVideoFormat = selectedOption?.videoFormat ?: settings.videoFormat
+        val effectiveHeight = if (selectedOption != null && !selectedOption.isAudio) {
+            selectedOption.videoHeight
+        } else {
+            settings.videoQuality.heightLimit
+        }
+
+        val formatLabel = if (effectiveMode == DownloadMode.AUDIO) {
+            effectiveAudioFormat.label
+        } else {
+            val q = if (effectiveHeight != null) "${effectiveHeight}p" else "En İyi"
+            "${effectiveVideoFormat.label} · $q"
+        }
         val subFolder = if (settings.organizeByPlatform) {
             "MedyaIndirici/${platform.folderName}"
         } else {
@@ -133,21 +283,20 @@ class DownloaderEngine(
                     addOption("--no-playlist")
                 }
 
-                if (settings.mode == DownloadMode.AUDIO) {
+                if (effectiveMode == DownloadMode.AUDIO) {
                     addOption("-x")
-                    addOption("--audio-format", settings.audioFormat.ext)
+                    addOption("--audio-format", effectiveAudioFormat.ext)
                     addOption("--audio-quality", "0")
                     if (settings.embedThumbnail &&
-                        (settings.audioFormat.ext == "mp3" || settings.audioFormat.ext == "m4a" || settings.audioFormat.ext == "flac")
+                        (effectiveAudioFormat.ext == "mp3" || effectiveAudioFormat.ext == "m4a" || effectiveAudioFormat.ext == "flac")
                     ) {
                         addOption("--embed-thumbnail")
                     }
                     addOption("--add-metadata")
                 } else {
-                    val height = settings.videoQuality.heightLimit
-                    val ext = settings.videoFormat.ext
-                    val selector = if (height != null) {
-                        "bestvideo[height<=$height][ext=$ext]+bestaudio/bestvideo[height<=$height]+bestaudio/best[height<=$height]/best"
+                    val ext = effectiveVideoFormat.ext
+                    val selector = if (effectiveHeight != null) {
+                        "bestvideo[height<=$effectiveHeight][ext=$ext]+bestaudio/bestvideo[height<=$effectiveHeight]+bestaudio/best[height<=$effectiveHeight]/best"
                     } else {
                         "bestvideo[ext=$ext]+bestaudio/bestvideo+bestaudio/best"
                     }
@@ -225,7 +374,7 @@ class DownloaderEngine(
 
             val historyItems = mutableListOf<HistoryItem>()
             for (file in producedFiles) {
-                val mimeType = guessMimeType(file.name, settings.mode)
+                val mimeType = guessMimeType(file.name, effectiveMode)
                 val savedUri = publishToDownloads(file, subFolder, mimeType)
                 val itemTitle = if (producedFiles.size == 1 && !knownTitle.isNullOrBlank()) {
                     knownTitle
@@ -293,19 +442,6 @@ class DownloaderEngine(
         val file = cookiesFileProvider()
         if (file != null && file.exists() && file.length() > 0L) {
             request.addOption("--cookies", file.absolutePath)
-        }
-    }
-
-    private fun buildFormatLabel(settings: AppSettings): String {
-        return if (settings.mode == DownloadMode.AUDIO) {
-            settings.audioFormat.label
-        } else {
-            val q = if (settings.videoQuality.heightLimit != null) {
-                "${settings.videoQuality.heightLimit}p"
-            } else {
-                "En İyi"
-            }
-            "${settings.videoFormat.label} · $q"
         }
     }
 

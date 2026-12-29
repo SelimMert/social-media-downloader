@@ -62,9 +62,9 @@ class MainActivity : ComponentActivity() {
                 MainScreen(
                     state = uiState,
                     onTabSelect = viewModel::selectTab,
-                    onUrlChange = viewModel::onUrlChanged,
-                    onFetchPreview = viewModel::fetchPreview,
-                    onDownloadClick = viewModel::startDownload,
+                    onUrlChange = { url, immediate -> viewModel.onUrlChanged(url, immediate) },
+                    onShowOptionsClick = viewModel::onShowOptionsClick,
+                    onDownloadOption = viewModel::downloadOption,
                     onCancelClick = viewModel::cancelDownload,
                     onModeChange = viewModel::setMode,
                     onVideoQualityChange = viewModel::setVideoQuality,

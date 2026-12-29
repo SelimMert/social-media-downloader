@@ -64,13 +64,26 @@ data class AppSettings(
     val cookiesFileName: String? = null
 )
 
+data class FormatOption(
+    val id: String,
+    val isAudio: Boolean,
+    val title: String,
+    val subtitle: String,
+    val videoHeight: Int? = null,
+    val videoFormat: VideoFormat? = null,
+    val audioFormat: AudioFormat? = null,
+    val estimatedSizeBytes: Long = 0L
+)
+
 data class MediaPreview(
     val url: String,
     val title: String,
     val uploader: String,
     val durationSeconds: Long,
     val thumbnailUrl: String?,
-    val platform: PlatformType
+    val platform: PlatformType,
+    val videoOptions: List<FormatOption> = emptyList(),
+    val audioOptions: List<FormatOption> = emptyList()
 )
 
 data class HistoryItem(

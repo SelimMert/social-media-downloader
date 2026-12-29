@@ -11,6 +11,7 @@ import com.selimmert.medyaindirici.data.AudioFormat
 import com.selimmert.medyaindirici.data.DownloadMode
 import com.selimmert.medyaindirici.data.DownloadProgress
 import com.selimmert.medyaindirici.data.EngineState
+import com.selimmert.medyaindirici.data.FormatOption
 import com.selimmert.medyaindirici.data.HistoryItem
 import com.selimmert.medyaindirici.data.MediaPreview
 import com.selimmert.medyaindirici.data.PlatformType
@@ -24,6 +25,7 @@ import com.yausername.youtubedl_android.YoutubeDL.CanceledException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,7 +48,11 @@ data class MainUiState(
     val settings: AppSettings = AppSettings(),
     val preview: MediaPreview? = null,
     val isFetchingPreview: Boolean = false,
+    val showDownloadOptions: Boolean = false,
+    val videoOptions: List<FormatOption> = emptyList(),
+    val audioOptions: List<FormatOption> = emptyList(),
     val isDownloading: Boolean = false,
+    val activeFormatLabel: String = "",
     val progress: DownloadProgress = DownloadProgress(),
     val isUpdatingEngine: Boolean = false,
     val history: List<HistoryItem> = emptyList(),
@@ -72,11 +78,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activeProcessId: String? = null
     private var activeDownloadJob: Job? = null
     private var previewJob: Job? = null
+    private var lastAutoFetchedUrl: String? = null
 
     init {
         viewModelScope.launch {
             app.engineState.collect { engineState ->
                 _uiState.update { it.copy(engineState = engineState) }
+                // Motor hazir olur olmaz bekleyen link varsa otomatik bilgi cek
+                if (engineState is EngineState.Ready) {
+                    val currentUrl = _uiState.value.urlInput.trim()
+                    if (UrlUtils.isValidHttpUrl(currentUrl)) {
+                        val normalized = UrlUtils.extractUrl(currentUrl)
+                        if (normalized != lastAutoFetchedUrl && !_uiState.value.isFetchingPreview) {
+                            schedulePreviewFetch(normalized, delayMs = 0L)
+                        }
+                    }
+                }
             }
         }
     }
@@ -85,37 +102,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selectedTab = index) }
     }
 
-    fun onUrlChanged(value: String) {
+    fun onUrlChanged(value: String, immediateFetch: Boolean = false) {
         val cleaned = if (value.contains("http://", true) || value.contains("https://", true)) {
-            if (value.contains(' ') || value.contains('\n')) UrlUtils.extractUrl(value) else value
+            if (value.contains(' ') || value.contains('\n')) UrlUtils.extractUrl(value) else value.trim()
         } else {
             value
         }
-        val detected = if (cleaned.isNotBlank() && UrlUtils.isValidHttpUrl(cleaned)) {
-            UrlUtils.detectPlatform(cleaned)
-        } else {
-            null
-        }
+        val isValid = cleaned.isNotBlank() && UrlUtils.isValidHttpUrl(cleaned)
+        val normalized = if (isValid) UrlUtils.extractUrl(cleaned) else ""
+        val detected = if (isValid) UrlUtils.detectPlatform(normalized) else null
+        val urlChanged = normalized != UrlUtils.extractUrl(_uiState.value.urlInput)
+
         _uiState.update { state ->
-            val clearPreview = state.preview != null && state.preview.url != UrlUtils.extractUrl(cleaned)
             state.copy(
                 urlInput = cleaned,
                 detectedPlatform = detected,
-                preview = if (clearPreview) null else state.preview
+                preview = if (urlChanged) null else state.preview,
+                showDownloadOptions = if (urlChanged) false else state.showDownloadOptions,
+                videoOptions = if (urlChanged) emptyList() else state.videoOptions,
+                audioOptions = if (urlChanged) emptyList() else state.audioOptions,
+                banner = if (urlChanged && state.banner?.type == BannerType.ERROR) null else state.banner
             )
+        }
+
+        if (!isValid) {
+            previewJob?.cancel()
+            lastAutoFetchedUrl = null
+            _uiState.update { it.copy(isFetchingPreview = false) }
+            return
+        }
+
+        if (normalized != lastAutoFetchedUrl || _uiState.value.preview == null) {
+            schedulePreviewFetch(normalized, delayMs = if (immediateFetch) 0L else 450L)
         }
     }
 
     fun handleSharedText(text: String) {
         val extracted = UrlUtils.extractUrl(text)
         if (extracted.isNotBlank()) {
-            onUrlChanged(extracted)
             _uiState.update {
                 it.copy(
                     selectedTab = 0,
                     banner = StatusBanner("Bağlantı paylaşımdan alındı.", BannerType.INFO)
                 )
             }
+            onUrlChanged(extracted, immediateFetch = true)
         }
     }
 
@@ -136,7 +167,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val next = transform(_uiState.value.settings)
         store.saveSettings(next)
-        _uiState.update { it.copy(settings = next) }
+        _uiState.update { state ->
+            // Video formati degisirse mevcut secenek etiketlerini de guncelle
+            val updatedVideos = state.videoOptions.map { opt ->
+                if (!opt.isAudio) {
+                    opt.copy(subtitle = next.videoFormat.label, videoFormat = next.videoFormat)
+                } else opt
+            }
+            state.copy(settings = next, videoOptions = updatedVideos)
+        }
     }
 
     fun setMode(mode: DownloadMode) = updateSettings { it.copy(mode = mode) }
@@ -181,47 +220,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- Onizleme ----
+    // ---- Otomatik Onizleme ----
 
-    fun fetchPreview() {
-        val state = _uiState.value
-        if (!ensureEngineReady()) return
-        val rawUrl = state.urlInput.trim()
-        if (!UrlUtils.isValidHttpUrl(rawUrl)) {
-            showBanner("Geçerli bir YouTube, Instagram, X veya TikTok bağlantısı gir.", BannerType.ERROR)
-            return
-        }
-
+    private fun schedulePreviewFetch(normalizedUrl: String, delayMs: Long) {
+        if (_uiState.value.engineState !is EngineState.Ready) return
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
-            _uiState.update { it.copy(isFetchingPreview = true, banner = null) }
+            if (delayMs > 0L) delay(delayMs)
+            lastAutoFetchedUrl = normalizedUrl
+            _uiState.update { it.copy(isFetchingPreview = true) }
             try {
                 val preview = withContext(Dispatchers.IO) {
-                    engine.fetchPreview(rawUrl, state.settings)
+                    engine.fetchPreview(normalizedUrl, _uiState.value.settings)
                 }
-                _uiState.update {
-                    it.copy(
-                        isFetchingPreview = false,
-                        preview = preview,
-                        detectedPlatform = preview.platform
-                    )
+                _uiState.update { state ->
+                    if (UrlUtils.extractUrl(state.urlInput) != normalizedUrl) {
+                        state
+                    } else {
+                        state.copy(
+                            isFetchingPreview = false,
+                            preview = preview,
+                            detectedPlatform = preview.platform,
+                            videoOptions = if (state.showDownloadOptions) preview.videoOptions else state.videoOptions,
+                            audioOptions = if (state.showDownloadOptions) preview.audioOptions else state.audioOptions
+                        )
+                    }
                 }
             } catch (_: CancellationException) {
                 _uiState.update { it.copy(isFetchingPreview = false) }
             } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isFetchingPreview = false,
-                        banner = StatusBanner(e.message ?: "Bilgi alınamadı.", BannerType.ERROR)
-                    )
+                _uiState.update { state ->
+                    if (UrlUtils.extractUrl(state.urlInput) != normalizedUrl) {
+                        state
+                    } else {
+                        state.copy(
+                            isFetchingPreview = false,
+                            banner = StatusBanner(e.message ?: "Bilgi alınamadı.", BannerType.ERROR)
+                        )
+                    }
                 }
             }
         }
     }
 
-    // ---- Indirme ----
+    // ---- "Indir" Butonu: Once secenek listesini goster ----
 
-    fun startDownload() {
+    fun onShowOptionsClick() {
+        val state = _uiState.value
+        if (state.isDownloading) return
+        if (!ensureEngineReady()) return
+
+        val rawUrl = state.urlInput.trim()
+        if (!UrlUtils.isValidHttpUrl(rawUrl)) {
+            showBanner("Geçerli bir YouTube, Instagram, X veya TikTok bağlantısı yapıştır.", BannerType.ERROR)
+            return
+        }
+
+        val normalized = UrlUtils.extractUrl(rawUrl)
+        val preview = state.preview?.takeIf { it.url == normalized }
+
+        if (preview != null) {
+            _uiState.update {
+                it.copy(
+                    showDownloadOptions = true,
+                    videoOptions = preview.videoOptions.ifEmpty { engine.defaultVideoOptions(state.settings.videoFormat) },
+                    audioOptions = preview.audioOptions.ifEmpty { engine.defaultAudioOptions() },
+                    banner = null
+                )
+            }
+        } else {
+            // Onizleme henuz hazir degilse varsayilan secenekleri hemen ac ve arka planda gercek formatlari cek
+            _uiState.update {
+                it.copy(
+                    showDownloadOptions = true,
+                    videoOptions = engine.defaultVideoOptions(state.settings.videoFormat),
+                    audioOptions = engine.defaultAudioOptions(),
+                    banner = null
+                )
+            }
+            if (!state.isFetchingPreview) {
+                schedulePreviewFetch(normalized, delayMs = 0L)
+            }
+        }
+    }
+
+    // ---- Secenekten Indirme Baslat ----
+
+    fun downloadOption(option: FormatOption) {
         val state = _uiState.value
         if (state.isDownloading) return
         if (!ensureEngineReady()) return
@@ -234,12 +319,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val processId = "dl_${UUID.randomUUID().toString().take(8)}"
         activeProcessId = processId
-        val knownTitle = state.preview?.takeIf { it.url == UrlUtils.extractUrl(rawUrl) }?.title
+        val normalized = UrlUtils.extractUrl(rawUrl)
+        val knownTitle = state.preview?.takeIf { it.url == normalized }?.title
+        val optionLabel = if (option.isAudio) option.title else "${option.title} · ${option.subtitle}"
 
         activeDownloadJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isDownloading = true,
+                    activeFormatLabel = optionLabel,
                     progress = DownloadProgress(0f, "", "", "Başlatılıyor..."),
                     banner = null
                 )
@@ -249,6 +337,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     engine.download(
                         rawUrl = rawUrl,
                         settings = state.settings,
+                        selectedOption = option,
                         processId = processId,
                         knownTitle = knownTitle
                     ) { progress ->
@@ -270,6 +359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isDownloading = false,
+                        activeFormatLabel = "",
                         progress = DownloadProgress(100f, "", "", "Tamamlandı"),
                         history = updatedHistory,
                         banner = StatusBanner(msg, BannerType.SUCCESS)
@@ -279,6 +369,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isDownloading = false,
+                        activeFormatLabel = "",
                         progress = DownloadProgress(),
                         banner = StatusBanner("İndirme iptal edildi.", BannerType.INFO)
                     )
@@ -287,6 +378,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isDownloading = false,
+                        activeFormatLabel = "",
                         progress = DownloadProgress(),
                         banner = StatusBanner("İndirme iptal edildi.", BannerType.INFO)
                     )
@@ -295,6 +387,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         isDownloading = false,
+                        activeFormatLabel = "",
                         progress = DownloadProgress(),
                         banner = StatusBanner(e.message ?: "İndirme başarısız.", BannerType.ERROR)
                     )
@@ -319,9 +412,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---- Gecmis ----
 
     fun retryHistoryItem(item: HistoryItem) {
-        onUrlChanged(item.url)
         _uiState.update { it.copy(selectedTab = 0) }
-        startDownload()
+        onUrlChanged(item.url, immediateFetch = true)
+        onShowOptionsClick()
     }
 
     fun removeHistoryItem(id: String) {
