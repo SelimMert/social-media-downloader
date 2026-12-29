@@ -27,3 +27,12 @@
 ------------------------------
 <img width="1128" height="836" alt="image" src="https://github.com/user-attachments/assets/fe4630d6-3c3a-49a8-a2db-7f8dc9f9f3db" />
 
+## Android Sürümü (`android/`)
+
+Aynı tasarım ve özelliklerle native **Kotlin + Jetpack Compose + Material 3** Android uygulaması [`android/`](./android) klasöründe yer alır:
+
+- YouTube, Instagram, X (Twitter) ve TikTok **Paylaş → Medya İndirici** desteği
+- Yerleşik `yt-dlp` + `FFmpeg` (`youtubedl-android 0.18.1`), uygulama içi güncelleme
+- `MediaStore.Downloads` ile Android 7–15 uyumlu kayıt (`Downloads/MedyaIndirici/<Platform>/`)
+- Kalıcı ayarlar, Geçmiş İndirmeler, altyazı, oynatma listesi ve `cookies.txt` desteği
+- GitHub Actions (`.github/workflows/build-android.yml`) ile otomatik APK derleme
