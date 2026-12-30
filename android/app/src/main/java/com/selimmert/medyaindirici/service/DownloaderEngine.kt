@@ -122,117 +122,139 @@ class DownloaderEngine(
     }
 
     /**
-     * YouTube InnerTube ANDROID_VR API ile Python baslatmadan ~0.3 sn icinde
-     * baslik, kanal, sure, kapak ve gercek video kalitelerini + dosya boyutlarini ceker.
+     * YouTube InnerTube IOS (ve yedek ANDROID_VR) API ile Python baslatmadan ~0.3 sn icinde
+     * baslik, kanal, sure, kapak ve videonun GERCEK kalitelerini + dosya boyutlarini ceker.
      */
     private fun fetchYouTubeFast(
         originalUrl: String,
         preferredVideoFormat: VideoFormat
     ): MediaPreview? {
         val videoId = ytIdRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
-        val payload = """{"videoId":"$videoId","context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","androidSdkVersion":34,"hl":"tr","gl":"TR"}}}"""
-        val jsonText = httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload)
-        if (jsonText != null) {
+        val payloads = listOf(
+            """{"videoId":"$videoId","context":{"client":{"clientName":"IOS","clientVersion":"20.10.4","deviceMake":"Apple","deviceModel":"iPhone16,2","hl":"tr","gl":"TR"}}}""",
+            """{"videoId":"$videoId","context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","androidSdkVersion":34,"hl":"tr","gl":"TR"}}}"""
+        )
+
+        for (payload in payloads) {
+            val jsonText = httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload)
+                ?: continue
             try {
                 val root = JSONObject(jsonText)
                 val status = root.optJSONObject("playabilityStatus")?.optString("status", "")
                 val details = root.optJSONObject("videoDetails")
-                if (status == "OK" && details != null) {
-                    val title = details.optString("title").ifBlank { "YouTube Video" }
-                    val author = details.optString("author").orEmpty()
-                    val duration = details.optString("lengthSeconds").toLongOrNull() ?: 0L
-                    val thumbs = details.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
-                    val thumbUrl = if (thumbs != null && thumbs.length() > 0) {
-                        thumbs.optJSONObject(thumbs.length() - 1)?.optString("url")
-                    } else {
-                        "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
-                    }
+                val streamingData = root.optJSONObject("streamingData")
+                if (status != "OK" || details == null || streamingData == null) continue
 
-                    val streamingData = root.optJSONObject("streamingData")
-                    val bestHeightSize = mutableMapOf<Int, Long>()
-                    var bestAudioSize = 0L
+                val bestHeightSize = mutableMapOf<Int, Long>()
+                val bestHeightMp4Size = mutableMapOf<Int, Long>()
+                var bestAudioSize = 0L
+                var bestM4aAudioSize = 0L
 
-                    fun scanArray(arr: org.json.JSONArray?) {
-                        if (arr == null) return
-                        for (i in 0 until arr.length()) {
-                            val f = arr.optJSONObject(i) ?: continue
-                            val mime = f.optString("mimeType", "")
-                            val height = f.optInt("height", 0)
-                            val size = f.optString("contentLength").toLongOrNull() ?: 0L
-                            if (mime.startsWith("video/", ignoreCase = true) && height >= 144) {
-                                val bucket = normalizeHeightBucket(height)
-                                val prev = bestHeightSize[bucket] ?: 0L
-                                if (size > prev) bestHeightSize[bucket] = size
-                            } else if (mime.startsWith("audio/", ignoreCase = true)) {
-                                if (size > bestAudioSize) bestAudioSize = size
-                            }
-                        }
-                    }
-
-                    scanArray(streamingData?.optJSONArray("adaptiveFormats"))
-                    scanArray(streamingData?.optJSONArray("formats"))
-
-                    val videoOptions = if (bestHeightSize.isNotEmpty()) {
-                        bestHeightSize.keys.sortedDescending().map { h ->
-                            val rawVideoSize = bestHeightSize[h] ?: 0L
-                            val estTotal = if (rawVideoSize > 0L) rawVideoSize + bestAudioSize else 0L
-                            val badge = when {
-                                h >= 2160 -> "4K (${h}p)"
-                                h >= 1440 -> "2K (${h}p)"
-                                h >= 1080 -> "Full HD (${h}p)"
-                                h >= 720 -> "HD (${h}p)"
-                                else -> "${h}p"
-                            }
-                            FormatOption(
-                                id = "v_$h",
-                                isAudio = false,
-                                title = badge,
-                                subtitle = preferredVideoFormat.label,
-                                videoHeight = h,
-                                videoFormat = preferredVideoFormat,
-                                estimatedSizeBytes = estTotal
+                fun scanArray(arr: org.json.JSONArray?) {
+                    if (arr == null) return
+                    for (i in 0 until arr.length()) {
+                        val f = arr.optJSONObject(i) ?: continue
+                        val mime = f.optString("mimeType", "")
+                        val size = f.optString("contentLength").toLongOrNull() ?: 0L
+                        if (mime.startsWith("video/", ignoreCase = true)) {
+                            val res = parseTrueResolution(
+                                qualityLabel = f.optString("qualityLabel", ""),
+                                width = f.optInt("width", 0),
+                                height = f.optInt("height", 0)
                             )
+                            if (res >= 144) {
+                                val prev = bestHeightSize[res] ?: 0L
+                                if (size > prev || res !in bestHeightSize) bestHeightSize[res] = size
+                                if (mime.startsWith("video/mp4", ignoreCase = true)) {
+                                    val prevMp4 = bestHeightMp4Size[res] ?: 0L
+                                    if (size > prevMp4 || res !in bestHeightMp4Size) bestHeightMp4Size[res] = size
+                                }
+                            }
+                        } else if (mime.startsWith("audio/", ignoreCase = true)) {
+                            if (mime.startsWith("audio/mp4", ignoreCase = true)) {
+                                if (size > bestM4aAudioSize) bestM4aAudioSize = size
+                            }
+                            if (size > bestAudioSize) bestAudioSize = size
                         }
-                    } else {
-                        defaultVideoOptions(preferredVideoFormat)
                     }
+                }
 
-                    return MediaPreview(
-                        url = originalUrl,
-                        title = title,
-                        uploader = author,
-                        durationSeconds = duration,
-                        thumbnailUrl = thumbUrl,
-                        platform = PlatformType.YOUTUBE,
-                        videoOptions = videoOptions,
-                        audioOptions = defaultAudioOptions(bestAudioSize = bestAudioSize)
+                scanArray(streamingData.optJSONArray("adaptiveFormats"))
+                scanArray(streamingData.optJSONArray("formats"))
+
+                // Gercek format bulunamadiysa sonraki client'i dene (sahte 1080p uretme!)
+                if (bestHeightSize.isEmpty()) continue
+
+                val title = details.optString("title").ifBlank { "YouTube Video" }
+                val author = details.optString("author").orEmpty()
+                val duration = details.optString("lengthSeconds").toLongOrNull() ?: 0L
+                val thumbs = details.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                val thumbUrl = if (thumbs != null && thumbs.length() > 0) {
+                    thumbs.optJSONObject(thumbs.length() - 1)?.optString("url")
+                } else {
+                    "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                }
+
+                val audioForEst = if (bestM4aAudioSize > 0L) bestM4aAudioSize else bestAudioSize
+                val videoOptions = bestHeightSize.keys.sortedDescending().map { h ->
+                    val rawVideoSize = if (preferredVideoFormat == VideoFormat.MP4 && (bestHeightMp4Size[h] ?: 0L) > 0L) {
+                        bestHeightMp4Size[h] ?: 0L
+                    } else {
+                        bestHeightSize[h] ?: 0L
+                    }
+                    val estTotal = if (rawVideoSize > 0L) rawVideoSize + audioForEst else 0L
+                    val badge = when {
+                        h >= 2160 -> "4K (${h}p)"
+                        h >= 1440 -> "2K (${h}p)"
+                        h >= 1080 -> "Full HD (${h}p)"
+                        h >= 720 -> "HD (${h}p)"
+                        else -> "${h}p"
+                    }
+                    FormatOption(
+                        id = "v_$h",
+                        isAudio = false,
+                        title = badge,
+                        subtitle = preferredVideoFormat.label,
+                        videoHeight = h,
+                        videoFormat = preferredVideoFormat,
+                        estimatedSizeBytes = estTotal
                     )
                 }
+
+                return MediaPreview(
+                    url = originalUrl,
+                    title = title,
+                    uploader = author,
+                    durationSeconds = duration,
+                    thumbnailUrl = thumbUrl,
+                    platform = PlatformType.YOUTUBE,
+                    videoOptions = videoOptions,
+                    audioOptions = defaultAudioOptions(bestAudioSize = audioForEst)
+                )
             } catch (e: Exception) {
                 Log.w("MedyaEngine", "YouTube InnerTube parse hatasi: ${e.message}")
             }
         }
 
-        // Yedek hizli yol: YouTube oEmbed (~150 ms)
-        val encoded = java.net.URLEncoder.encode(originalUrl, "UTF-8")
-        val oembed = httpGetText("https://www.youtube.com/oembed?url=$encoded&format=json") ?: return null
-        return try {
-            val obj = JSONObject(oembed)
-            val title = obj.optString("title").takeIf { it.isNotBlank() } ?: return null
-            MediaPreview(
-                url = originalUrl,
-                title = title,
-                uploader = obj.optString("author_name").orEmpty(),
-                durationSeconds = 0L,
-                thumbnailUrl = obj.optString("thumbnail_url").takeIf { it.isNotBlank() }
-                    ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
-                platform = PlatformType.YOUTUBE,
-                videoOptions = defaultVideoOptions(preferredVideoFormat),
-                audioOptions = defaultAudioOptions()
-            )
-        } catch (_: Exception) {
-            null
+        return null
+    }
+
+    private val qualityLabelRegex = Regex("""(\d{3,4})p""", RegexOption.IGNORE_CASE)
+
+    /**
+     * Dikey (Shorts 1080x1920) ve yatay (1920x1080) videolarin ikisi icin de dogru cozunurlugu verir.
+     */
+    private fun parseTrueResolution(qualityLabel: String, width: Int, height: Int): Int {
+        val fromLabel = qualityLabelRegex.find(qualityLabel)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (fromLabel != null && fromLabel >= 144) {
+            return normalizeHeightBucket(fromLabel)
         }
+        val shortEdge = when {
+            width > 0 && height > 0 -> minOf(width, height)
+            height > 0 -> height
+            else -> width
+        }
+        return if (shortEdge >= 144) normalizeHeightBucket(shortEdge) else 0
     }
 
     /**
@@ -558,14 +580,17 @@ class DownloaderEngine(
                 val f = formats.optJSONObject(i) ?: continue
                 val vcodec = f.optString("vcodec", "none")
                 val acodec = f.optString("acodec", "none")
+                val width = f.optInt("width", 0)
                 val height = f.optInt("height", 0)
                 val size = f.optLong("filesize", 0L).takeIf { it > 0L }
                     ?: f.optLong("filesize_approx", 0L)
 
                 if (vcodec != "none" && height >= 144) {
-                    val bucket = normalizeHeightBucket(height)
-                    val prev = bestHeightSize[bucket] ?: 0L
-                    if (size > prev) bestHeightSize[bucket] = size
+                    val bucket = parseTrueResolution(f.optString("format_note", ""), width, height)
+                    if (bucket >= 144) {
+                        val prev = bestHeightSize[bucket] ?: 0L
+                        if (size > prev || bucket !in bestHeightSize) bestHeightSize[bucket] = size
+                    }
                 } else if (acodec != "none" && vcodec == "none") {
                     if (size > bestAudioSize) bestAudioSize = size
                 }
@@ -879,21 +904,18 @@ class DownloaderEngine(
                 addOption("--add-metadata")
             } else {
                 val ext = effectiveVideoFormat.ext
-                // MP4 icin once m4a (AAC) ses tercih et -> FFmpeg yeniden kodlamadan aninda birlestirir
-                val selector = if (ext == "mp4") {
-                    if (effectiveHeight != null) {
-                        "bestvideo[height<=$effectiveHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$effectiveHeight]+bestaudio/best[height<=$effectiveHeight]/best"
-                    } else {
-                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-                    }
-                } else {
-                    if (effectiveHeight != null) {
-                        "bestvideo[height<=$effectiveHeight][ext=$ext]+bestaudio/bestvideo[height<=$effectiveHeight]+bestaudio/best[height<=$effectiveHeight]/best"
-                    } else {
-                        "bestvideo[ext=$ext]+bestaudio/bestvideo+bestaudio/best"
-                    }
+                // yt-dlp -S "res:H,ext:mp4:m4a" hem yatay hem dikey (Shorts/Reels) videolarda dogru cozunurlugu secer
+                addOption("-f", "bv*+ba/b")
+                val sortParts = mutableListOf<String>()
+                if (effectiveHeight != null) {
+                    sortParts += "res:$effectiveHeight"
                 }
-                addOption("-f", selector)
+                if (ext == "mp4") {
+                    sortParts += "ext:mp4:m4a"
+                } else {
+                    sortParts += "ext:$ext"
+                }
+                addOption("-S", sortParts.joinToString(","))
                 addOption("--merge-output-format", ext)
                 if (settings.subtitleOption.code != null) {
                     addOption("--write-subs")
