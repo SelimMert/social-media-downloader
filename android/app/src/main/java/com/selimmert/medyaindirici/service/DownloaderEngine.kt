@@ -50,11 +50,31 @@ class DownloaderEngine(
     private val mobileUserAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
+    private val previewCache = java.util.concurrent.ConcurrentHashMap<String, MediaPreview>()
+
     fun fetchPreview(rawUrl: String, settings: AppSettings): MediaPreview {
         val url = UrlUtils.extractUrl(rawUrl)
         val platform = UrlUtils.detectPlatform(url)
+        val cacheKey = "$url|${settings.videoFormat.ext}|${settings.downloadPlaylist}"
+        previewCache[cacheKey]?.let { return it }
 
-        // 1. Once yt-dlp ile dene (YouTube icin gerekirse alternatif client ile otomatik tekrar dener)
+        val hasCookies = !settings.cookiesFileName.isNullOrBlank()
+
+        // 1. Instagram & X icin hizli HTTP onizleme (yt-dlp Python baslatmadan ~0.3 sn)
+        if (!hasCookies && platform == PlatformType.INSTAGRAM) {
+            fetchInstagramEmbedFallback(url, settings.videoFormat)?.let {
+                previewCache[cacheKey] = it
+                return it
+            }
+        }
+        if (!hasCookies && platform == PlatformType.X) {
+            fetchXFallback(url, settings.videoFormat)?.let {
+                previewCache[cacheKey] = it
+                return it
+            }
+        }
+
+        // 2. yt-dlp ile cek (YouTube gerekirse alternatif client ile otomatik tekrar dener)
         val ytdlpPreview = tryFetchWithYtDlp(url, platform, settings, useAltYoutubeClient = false)
             ?: if (platform == PlatformType.YOUTUBE) {
                 tryFetchWithYtDlp(url, platform, settings, useAltYoutubeClient = true)
@@ -62,19 +82,25 @@ class DownloaderEngine(
                 null
             }
 
-        if (ytdlpPreview != null) return ytdlpPreview
-
-        // 2. Instagram icin cerezsiz herkese acik embed fallback
-        if (platform == PlatformType.INSTAGRAM) {
-            fetchInstagramEmbedFallback(url, settings.videoFormat)?.let { return it }
+        if (ytdlpPreview != null) {
+            previewCache[cacheKey] = ytdlpPreview
+            return ytdlpPreview
         }
 
-        // 3. X (Twitter) icin cerezsiz herkese acik API fallback
-        if (platform == PlatformType.X) {
-            fetchXFallback(url, settings.videoFormat)?.let { return it }
+        // 3. Cerezli modda yt-dlp basarisiz olursa yine herkese acik fallback'i dene
+        if (hasCookies && platform == PlatformType.INSTAGRAM) {
+            fetchInstagramEmbedFallback(url, settings.videoFormat)?.let {
+                previewCache[cacheKey] = it
+                return it
+            }
+        }
+        if (hasCookies && platform == PlatformType.X) {
+            fetchXFallback(url, settings.videoFormat)?.let {
+                previewCache[cacheKey] = it
+                return it
+            }
         }
 
-        // 4. Hicbiri basarili olamadiysa anlasilir hata firlat
         throw RuntimeException(buildFallbackFailureMessage(platform))
     }
 
@@ -88,6 +114,9 @@ class DownloaderEngine(
             addOption("--dump-single-json")
             addOption("--no-warnings")
             addOption("--skip-download")
+            addOption("--no-check-certificates")
+            addOption("--socket-timeout", "10")
+            addOption("--extractor-retries", "1")
             if (settings.downloadPlaylist) {
                 addOption("--yes-playlist")
                 addOption("--flat-playlist")
@@ -573,10 +602,14 @@ class DownloaderEngine(
             addOption("--newline")
             addOption("--no-warnings")
             addOption("--no-mtime")
+            addOption("--no-check-certificates")
             addOption("--restrict-filenames")
-            addOption("--retries", "10")
-            addOption("--fragment-retries", "10")
-            addOption("--concurrent-fragments", "4")
+            addOption("--socket-timeout", "15")
+            addOption("--retries", "8")
+            addOption("--fragment-retries", "8")
+            addOption("--concurrent-fragments", "8")
+            addOption("--buffer-size", "64K")
+            addOption("--http-chunk-size", "10M")
             addOption("-o", File(workDir, "%(title).120s [%(id)s].%(ext)s").absolutePath)
 
             if (settings.downloadPlaylist) {
@@ -622,6 +655,8 @@ class DownloaderEngine(
         }
 
         var lastPercent = 0f
+        var lastEmitMs = 0L
+        var lastStatus = ""
         return try {
             val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
                 val cleanLine = line.trim()
@@ -632,11 +667,6 @@ class DownloaderEngine(
                     lastPercent
                 }
 
-                val speed = speedRegex.find(cleanLine)?.groupValues?.getOrNull(1).orEmpty()
-                val eta = when {
-                    etaInSeconds > 0L -> UrlUtils.formatDuration(etaInSeconds)
-                    else -> etaRegex.find(cleanLine)?.groupValues?.getOrNull(1).orEmpty()
-                }
                 val status = when {
                     cleanLine.contains("[Merger]", ignoreCase = true) ||
                         cleanLine.contains("Merging formats", ignoreCase = true) -> "Birleştiriliyor..."
@@ -646,6 +676,19 @@ class DownloaderEngine(
                     cleanLine.contains("[download]", ignoreCase = true) && safePercent >= 99.5f -> "Tamamlanıyor..."
                     cleanLine.contains("[download]", ignoreCase = true) -> "İndiriliyor..."
                     else -> "Hazırlanıyor..."
+                }
+
+                val now = System.currentTimeMillis()
+                if (now - lastEmitMs < 180L && status == lastStatus && safePercent < 99.5f) {
+                    return@execute
+                }
+                lastEmitMs = now
+                lastStatus = status
+
+                val speed = speedRegex.find(cleanLine)?.groupValues?.getOrNull(1).orEmpty()
+                val eta = when {
+                    etaInSeconds > 0L -> UrlUtils.formatDuration(etaInSeconds)
+                    else -> etaRegex.find(cleanLine)?.groupValues?.getOrNull(1).orEmpty()
                 }
 
                 onProgress(
@@ -692,7 +735,7 @@ class DownloaderEngine(
 
             conn.inputStream.use { input ->
                 targetFile.outputStream().use { output ->
-                    val buffer = ByteArray(16 * 1024)
+                    val buffer = ByteArray(64 * 1024)
                     while (true) {
                         if (Thread.currentThread().isInterrupted) {
                             throw InterruptedException()
@@ -703,7 +746,7 @@ class DownloaderEngine(
                         downloaded += read
 
                         val now = System.currentTimeMillis()
-                        if (now - lastEmitMs >= 200L) {
+                        if (now - lastEmitMs >= 220L) {
                             lastEmitMs = now
                             val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
                             val bps = (downloaded / elapsedSec).toLong()

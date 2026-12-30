@@ -63,6 +63,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -1012,13 +1013,15 @@ private fun HistoryRow(
     onRemove: () -> Unit
 ) {
     val badgeColor = Color(item.platform.colorHex)
-    val dateText = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(item.timestampMs))
-    val meta = buildList {
-        add(item.formatLabel)
-        val size = UrlUtils.formatBytes(item.fileSizeBytes)
-        if (size.isNotBlank()) add(size)
-        add(dateText)
-    }.joinToString(" · ")
+    val meta = remember(item.id, item.timestampMs, item.fileSizeBytes, item.formatLabel) {
+        val dateText = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(item.timestampMs))
+        buildList {
+            add(item.formatLabel)
+            val size = UrlUtils.formatBytes(item.fileSizeBytes)
+            if (size.isNotBlank()) add(size)
+            add(dateText)
+        }.joinToString(" · ")
+    }
 
     Column(
         modifier = Modifier

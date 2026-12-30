@@ -76,8 +76,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    // Ayni anda en fazla 2 paralel indirme, fazlasini otomatik siraya alir
-    private val downloadSemaphore = Semaphore(2)
+    // Ayni anda en fazla 3 paralel indirme, fazlasini otomatik siraya alir
+    private val downloadSemaphore = Semaphore(3)
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private var previewJob: Job? = null
     private var lastAutoFetchedUrl: String? = null
@@ -112,6 +112,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isValid = cleaned.isNotBlank() && UrlUtils.isValidHttpUrl(cleaned)
         val normalized = if (isValid) UrlUtils.extractUrl(cleaned) else ""
         val detected = if (isValid) UrlUtils.detectPlatform(normalized) else null
+        val prevLen = _uiState.value.urlInput.length
         val urlChanged = normalized != UrlUtils.extractUrl(_uiState.value.urlInput)
 
         _uiState.update { state ->
@@ -133,8 +134,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val looksLikePaste = immediateFetch || (cleaned.length - prevLen >= 10)
         if (normalized != lastAutoFetchedUrl || _uiState.value.preview == null) {
-            schedulePreviewFetch(normalized, delayMs = if (immediateFetch) 0L else 450L)
+            schedulePreviewFetch(normalized, delayMs = if (looksLikePaste) 0L else 200L)
         }
     }
 

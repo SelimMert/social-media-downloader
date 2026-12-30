@@ -10,6 +10,7 @@ import com.yausername.youtubedl_android.YoutubeDLException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,6 +61,8 @@ class MedyaApp : Application() {
     private fun autoUpdateYtDlpIfDue() {
         appScope.launch {
             try {
+                // Ilk acilistaki kullanici islemini yavaslatmamak icin 15 sn bekle
+                delay(15_000L)
                 val prefs = getSharedPreferences("medya_engine_meta", Context.MODE_PRIVATE)
                 val lastCheck = prefs.getLong("last_ytdlp_update_ms", 0L)
                 val now = System.currentTimeMillis()
