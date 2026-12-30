@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.selimmert.medyaindirici.R
+import com.selimmert.medyaindirici.data.ActiveDownloadTask
 import com.selimmert.medyaindirici.data.AudioFormat
 import com.selimmert.medyaindirici.data.DownloadMode
 import com.selimmert.medyaindirici.data.EngineState
@@ -116,7 +117,7 @@ fun MainScreen(
     onUrlChange: (String, Boolean) -> Unit,
     onShowOptionsClick: () -> Unit,
     onDownloadOption: (FormatOption) -> Unit,
-    onCancelClick: () -> Unit,
+    onCancelDownload: (String) -> Unit,
     onModeChange: (DownloadMode) -> Unit,
     onVideoQualityChange: (VideoQuality) -> Unit,
     onVideoFormatChange: (VideoFormat) -> Unit,
@@ -168,7 +169,7 @@ fun MainScreen(
                 onUrlChange = onUrlChange,
                 onShowOptionsClick = onShowOptionsClick,
                 onDownloadOption = onDownloadOption,
-                onCancelClick = onCancelClick,
+                onCancelDownload = onCancelDownload,
                 onShowBanner = onShowBanner,
                 onHistoryOpen = onHistoryOpen,
                 onHistoryShare = onHistoryShare,
@@ -398,7 +399,7 @@ private fun DownloadTab(
     onUrlChange: (String, Boolean) -> Unit,
     onShowOptionsClick: () -> Unit,
     onDownloadOption: (FormatOption) -> Unit,
-    onCancelClick: () -> Unit,
+    onCancelDownload: (String) -> Unit,
     onShowBanner: (String, BannerType) -> Unit,
     onHistoryOpen: (HistoryItem) -> Unit,
     onHistoryShare: (HistoryItem) -> Unit,
@@ -515,54 +516,66 @@ private fun DownloadTab(
             }
         }
 
-        // 4. Indir butonu (bilgi kutucugunun ALTINDA, secenek listelerinin USTUNDE)
+        // 4. Indir butonu (HER ZAMAN acik — baska indirme surerken bile yeni link eklenebilir)
         item {
-            if (state.isDownloading) {
-                DownloadProgressCard(
-                    state = state,
-                    onCancelClick = onCancelClick
-                )
-            } else {
-                val enabled = state.urlInput.isNotBlank() && state.engineState is EngineState.Ready
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            if (enabled) AccentGradient
-                            else Brush.linearGradient(listOf(MedyaColors.CardElevated, MedyaColors.CardElevated))
-                        )
-                        .clickable(enabled = enabled, onClick = onShowOptionsClick),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.Download,
-                            contentDescription = null,
-                            tint = if (enabled) Color.White else MedyaColors.TextMuted,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "İndir",
-                            color = if (enabled) Color.White else MedyaColors.TextMuted,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+            val enabled = state.urlInput.isNotBlank() && state.engineState is EngineState.Ready
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(
+                        if (enabled) AccentGradient
+                        else Brush.linearGradient(listOf(MedyaColors.CardElevated, MedyaColors.CardElevated))
+                    )
+                    .clickable(enabled = enabled, onClick = onShowOptionsClick),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = null,
+                        tint = if (enabled) Color.White else MedyaColors.TextMuted,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "İndir",
+                        color = if (enabled) Color.White else MedyaColors.TextMuted,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
 
         // 5. Indirme secenekleri listesi ("Indir"e basinca acilir: once Video, sonra Ses)
-        if (state.showDownloadOptions && !state.isDownloading) {
+        if (state.showDownloadOptions) {
             item {
                 DownloadOptionsCard(
                     videoOptions = state.videoOptions,
                     audioOptions = state.audioOptions,
                     isRefreshing = state.isFetchingPreview,
                     onOptionClick = onDownloadOption
+                )
+            }
+        }
+
+        // 6. Aktif Indirmeler (arka planda calisan / siradaki indirmeler)
+        if (state.activeDownloads.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Aktif İndirmeler (${state.activeDownloads.size})",
+                    color = MedyaColors.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            items(state.activeDownloads, key = { it.id }) { task ->
+                ActiveDownloadRow(
+                    task = task,
+                    onCancel = { onCancelDownload(task.id) }
                 )
             }
         }
@@ -747,90 +760,88 @@ private fun PreviewCard(preview: MediaPreview, isRefreshing: Boolean) {
 }
 
 @Composable
-private fun DownloadProgressCard(
-    state: MainUiState,
-    onCancelClick: () -> Unit
+private fun ActiveDownloadRow(
+    task: ActiveDownloadTask,
+    onCancel: () -> Unit
 ) {
+    val badgeColor = Color(task.platform.colorHex)
     SectionCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(badgeColor.copy(alpha = 0.14f))
+                    .border(1.dp, badgeColor.copy(alpha = 0.35f), RoundedCornerShape(8.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(id = platformLogoRes(task.platform)),
+                    contentDescription = task.platform.displayName,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = state.progress.statusLine,
+                    text = task.title,
                     color = MedyaColors.TextPrimary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (state.activeFormatLabel.isNotBlank()) {
-                    Text(
-                        text = state.activeFormatLabel,
-                        color = MedyaColors.TextSecondary,
-                        fontSize = 11.sp
-                    )
-                }
+                val meta = buildList {
+                    add(task.formatLabel)
+                    add(task.statusLine)
+                    if (task.speedText.isNotBlank()) add(task.speedText)
+                    if (task.etaText.isNotBlank()) add(task.etaText)
+                }.joinToString(" · ")
+                Text(
+                    text = meta,
+                    color = MedyaColors.TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = "${state.progress.percent.toInt()}%",
+                text = if (task.isQueued) "Sırada" else "${task.percent.toInt()}%",
                 color = MedyaColors.VioletLight,
-                fontSize = 14.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
             )
+            IconButton(onClick = onCancel, modifier = Modifier.size(28.dp)) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "İptal",
+                    tint = MedyaColors.Danger,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(7.dp))
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(8.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .height(6.dp)
+                .clip(RoundedCornerShape(6.dp))
                 .background(MedyaColors.Surface)
         ) {
+            val fraction = if (task.isQueued) 0.08f else (task.percent / 100f).coerceIn(0.03f, 1f)
             Box(
                 modifier = Modifier
-                    .fillMaxWidth((state.progress.percent / 100f).coerceIn(0.02f, 1f))
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .fillMaxWidth(fraction)
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(6.dp))
                     .background(AccentGradient)
             )
-        }
-
-        val meta = buildList {
-            if (state.progress.speedText.isNotBlank()) add(state.progress.speedText)
-            if (state.progress.etaText.isNotBlank()) add("Kalan: ${state.progress.etaText}")
-        }.joinToString(" · ")
-
-        if (meta.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = meta,
-                color = MedyaColors.TextSecondary,
-                fontSize = 11.sp
-            )
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        OutlinedButton(
-            onClick = onCancelClick,
-            border = BorderStroke(1.dp, MedyaColors.Danger.copy(alpha = 0.6f)),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Stop,
-                contentDescription = null,
-                tint = MedyaColors.Danger,
-                modifier = Modifier.size(18.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("İptal Et", color = MedyaColors.Danger, fontWeight = FontWeight.SemiBold)
         }
     }
 }

@@ -65,7 +65,7 @@ class MainActivity : ComponentActivity() {
                     onUrlChange = { url, immediate -> viewModel.onUrlChanged(url, immediate) },
                     onShowOptionsClick = viewModel::onShowOptionsClick,
                     onDownloadOption = viewModel::downloadOption,
-                    onCancelClick = viewModel::cancelDownload,
+                    onCancelDownload = viewModel::cancelDownload,
                     onModeChange = viewModel::setMode,
                     onVideoQualityChange = viewModel::setVideoQuality,
                     onVideoFormatChange = viewModel::setVideoFormat,

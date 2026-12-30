@@ -6,10 +6,10 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.selimmert.medyaindirici.MedyaApp
+import com.selimmert.medyaindirici.data.ActiveDownloadTask
 import com.selimmert.medyaindirici.data.AppSettings
 import com.selimmert.medyaindirici.data.AudioFormat
 import com.selimmert.medyaindirici.data.DownloadMode
-import com.selimmert.medyaindirici.data.DownloadProgress
 import com.selimmert.medyaindirici.data.EngineState
 import com.selimmert.medyaindirici.data.FormatOption
 import com.selimmert.medyaindirici.data.HistoryItem
@@ -31,8 +31,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 enum class BannerType { INFO, SUCCESS, ERROR }
 
@@ -51,9 +54,7 @@ data class MainUiState(
     val showDownloadOptions: Boolean = false,
     val videoOptions: List<FormatOption> = emptyList(),
     val audioOptions: List<FormatOption> = emptyList(),
-    val isDownloading: Boolean = false,
-    val activeFormatLabel: String = "",
-    val progress: DownloadProgress = DownloadProgress(),
+    val activeDownloads: List<ActiveDownloadTask> = emptyList(),
     val isUpdatingEngine: Boolean = false,
     val history: List<HistoryItem> = emptyList(),
     val banner: StatusBanner? = null,
@@ -75,8 +76,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    private var activeProcessId: String? = null
-    private var activeDownloadJob: Job? = null
+    // Ayni anda en fazla 2 paralel indirme, fazlasini otomatik siraya alir
+    private val downloadSemaphore = Semaphore(2)
+    private val activeJobs = ConcurrentHashMap<String, Job>()
     private var previewJob: Job? = null
     private var lastAutoFetchedUrl: String? = null
 
@@ -84,7 +86,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             app.engineState.collect { engineState ->
                 _uiState.update { it.copy(engineState = engineState) }
-                // Motor hazir olur olmaz bekleyen link varsa otomatik bilgi cek
                 if (engineState is EngineState.Ready) {
                     val currentUrl = _uiState.value.urlInput.trim()
                     if (UrlUtils.isValidHttpUrl(currentUrl)) {
@@ -162,15 +163,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.initializeEngine()
     }
 
-    // ---- Ayarlar (degistigi anda otomatik kaydedilir) ----
+    // ---- Ayarlar ----
 
     private fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val next = transform(_uiState.value.settings)
         store.saveSettings(next)
         _uiState.update { state ->
-            // Video formati degisirse mevcut secenek etiketlerini de guncelle
             val updatedVideos = state.videoOptions.map { opt ->
-                if (!opt.isAudio) {
+                if (!opt.isAudio && opt.directMediaUrl == null) {
                     opt.copy(subtitle = next.videoFormat.label, videoFormat = next.videoFormat)
                 } else opt
             }
@@ -263,11 +263,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- "Indir" Butonu: Once secenek listesini goster ----
+    // ---- "Indir" Butonu: Her zaman acik, arka arkaya yeni linkler eklenebilir ----
 
     fun onShowOptionsClick() {
         val state = _uiState.value
-        if (state.isDownloading) return
         if (!ensureEngineReady()) return
 
         val rawUrl = state.urlInput.trim()
@@ -289,7 +288,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         } else {
-            // Onizleme henuz hazir degilse varsayilan secenekleri hemen ac ve arka planda gercek formatlari cek
             _uiState.update {
                 it.copy(
                     showDownloadOptions = true,
@@ -304,11 +302,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- Secenekten Indirme Baslat ----
+    // ---- Secenekten Arka Planda Indirme Baslat (Sirali / Paralel) ----
 
     fun downloadOption(option: FormatOption) {
         val state = _uiState.value
-        if (state.isDownloading) return
         if (!ensureEngineReady()) return
 
         val rawUrl = state.urlInput.trim()
@@ -317,96 +314,119 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val processId = "dl_${UUID.randomUUID().toString().take(8)}"
-        activeProcessId = processId
+        val taskId = "dl_${UUID.randomUUID().toString().take(8)}"
         val normalized = UrlUtils.extractUrl(rawUrl)
+        val platform = UrlUtils.detectPlatform(normalized)
         val knownTitle = state.preview?.takeIf { it.url == normalized }?.title
+        val displayTitle = knownTitle ?: "${platform.displayName} Medya"
         val optionLabel = if (option.isAudio) option.title else "${option.title} · ${option.subtitle}"
+        val snapshotSettings = state.settings
 
-        activeDownloadJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isDownloading = true,
-                    activeFormatLabel = optionLabel,
-                    progress = DownloadProgress(0f, "", "", "Başlatılıyor..."),
-                    banner = null
-                )
-            }
+        val newTask = ActiveDownloadTask(
+            id = taskId,
+            url = normalized,
+            title = displayTitle,
+            platform = platform,
+            formatLabel = optionLabel,
+            percent = 0f,
+            statusLine = "Sırada...",
+            isQueued = true
+        )
+
+        // Secenek listesini kapat ki kullanici hemen arkasindan baska link yapistirabilsin
+        _uiState.update {
+            it.copy(
+                showDownloadOptions = false,
+                activeDownloads = listOf(newTask) + it.activeDownloads,
+                banner = null
+            )
+        }
+
+        val job = viewModelScope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
-                    engine.download(
-                        rawUrl = rawUrl,
-                        settings = state.settings,
-                        selectedOption = option,
-                        processId = processId,
-                        knownTitle = knownTitle
-                    ) { progress ->
-                        _uiState.update { current ->
-                            if (current.isDownloading) current.copy(progress = progress) else current
+                downloadSemaphore.withPermit {
+                    updateActiveTask(taskId) {
+                        it.copy(isQueued = false, statusLine = "Başlatılıyor...")
+                    }
+
+                    val result = withContext(Dispatchers.IO) {
+                        engine.download(
+                            rawUrl = normalized,
+                            settings = snapshotSettings,
+                            selectedOption = option,
+                            processId = taskId,
+                            knownTitle = knownTitle
+                        ) { progress ->
+                            updateActiveTask(taskId) { task ->
+                                task.copy(
+                                    isQueued = false,
+                                    percent = progress.percent,
+                                    speedText = progress.speedText,
+                                    etaText = progress.etaText,
+                                    statusLine = progress.statusLine
+                                )
+                            }
                         }
                     }
-                }
 
-                val updatedHistory = (result.historyItems + _uiState.value.history).take(100)
-                store.saveHistory(updatedHistory)
+                    removeActiveTask(taskId)
+                    val updatedHistory = (result.historyItems + _uiState.value.history).take(100)
+                    store.saveHistory(updatedHistory)
 
-                val msg = if (result.savedCount == 1) {
-                    "İndirme tamamlandı → ${result.lastFolderLabel}"
-                } else {
-                    "${result.savedCount} dosya indirildi → ${result.lastFolderLabel}"
-                }
-
-                _uiState.update {
-                    it.copy(
-                        isDownloading = false,
-                        activeFormatLabel = "",
-                        progress = DownloadProgress(100f, "", "", "Tamamlandı"),
-                        history = updatedHistory,
-                        banner = StatusBanner(msg, BannerType.SUCCESS)
-                    )
+                    val msg = if (result.savedCount == 1) {
+                        "İndirildi → ${result.lastFolderLabel}"
+                    } else {
+                        "${result.savedCount} dosya indirildi → ${result.lastFolderLabel}"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            history = updatedHistory,
+                            banner = StatusBanner(msg, BannerType.SUCCESS)
+                        )
+                    }
                 }
             } catch (_: CanceledException) {
-                _uiState.update {
-                    it.copy(
-                        isDownloading = false,
-                        activeFormatLabel = "",
-                        progress = DownloadProgress(),
-                        banner = StatusBanner("İndirme iptal edildi.", BannerType.INFO)
-                    )
-                }
+                removeActiveTask(taskId)
             } catch (_: CancellationException) {
-                _uiState.update {
-                    it.copy(
-                        isDownloading = false,
-                        activeFormatLabel = "",
-                        progress = DownloadProgress(),
-                        banner = StatusBanner("İndirme iptal edildi.", BannerType.INFO)
-                    )
-                }
+                removeActiveTask(taskId)
             } catch (e: Exception) {
+                removeActiveTask(taskId)
                 _uiState.update {
                     it.copy(
-                        isDownloading = false,
-                        activeFormatLabel = "",
-                        progress = DownloadProgress(),
                         banner = StatusBanner(e.message ?: "İndirme başarısız.", BannerType.ERROR)
                     )
                 }
             } finally {
-                activeProcessId = null
-                activeDownloadJob = null
+                activeJobs.remove(taskId)
             }
+        }
+        activeJobs[taskId] = job
+    }
+
+    fun cancelDownload(taskId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            engine.cancel(taskId)
+        }
+        activeJobs.remove(taskId)?.cancel()
+        removeActiveTask(taskId)
+    }
+
+    private fun updateActiveTask(taskId: String, transform: (ActiveDownloadTask) -> ActiveDownloadTask) {
+        _uiState.update { state ->
+            state.copy(
+                activeDownloads = state.activeDownloads.map { task ->
+                    if (task.id == taskId) transform(task) else task
+                }
+            )
         }
     }
 
-    fun cancelDownload() {
-        val pid = activeProcessId
-        if (pid != null) {
-            viewModelScope.launch(Dispatchers.IO) {
-                engine.cancel(pid)
-            }
+    private fun removeActiveTask(taskId: String) {
+        _uiState.update { state ->
+            state.copy(
+                activeDownloads = state.activeDownloads.filterNot { it.id == taskId }
+            )
         }
-        activeDownloadJob?.cancel()
     }
 
     // ---- Gecmis ----

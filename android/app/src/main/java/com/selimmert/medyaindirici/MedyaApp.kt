@@ -1,9 +1,11 @@
 package com.selimmert.medyaindirici
 
 import android.app.Application
+import android.content.Context
 import com.selimmert.medyaindirici.data.EngineState
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDL.UpdateChannel
 import com.yausername.youtubedl_android.YoutubeDLException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +40,7 @@ class MedyaApp : Application() {
                     null
                 }
                 _engineState.value = EngineState.Ready(version)
+                autoUpdateYtDlpIfDue()
             } catch (e: YoutubeDLException) {
                 _engineState.value = EngineState.Error(
                     e.message ?: "İndirme motoru başlatılamadı."
@@ -46,6 +49,34 @@ class MedyaApp : Application() {
                 _engineState.value = EngineState.Error(
                     e.message ?: "Beklenmeyen başlatma hatası."
                 )
+            }
+        }
+    }
+
+    /**
+     * Ilk acilista veya 24 saatte bir yt-dlp motorunu arka planda sessizce gunceller;
+     * boylece YouTube / Instagram / X / TikTok extractor'lari hep guncel kalir.
+     */
+    private fun autoUpdateYtDlpIfDue() {
+        appScope.launch {
+            try {
+                val prefs = getSharedPreferences("medya_engine_meta", Context.MODE_PRIVATE)
+                val lastCheck = prefs.getLong("last_ytdlp_update_ms", 0L)
+                val now = System.currentTimeMillis()
+                if (now - lastCheck < 24L * 60L * 60L * 1000L) return@launch
+
+                prefs.edit().putLong("last_ytdlp_update_ms", now).apply()
+                YoutubeDL.getInstance().updateYoutubeDL(applicationContext, UpdateChannel.STABLE)
+                val updatedVersion = try {
+                    YoutubeDL.getInstance().version(applicationContext)
+                } catch (_: Exception) {
+                    null
+                }
+                if (updatedVersion != null) {
+                    _engineState.value = EngineState.Ready(updatedVersion)
+                }
+            } catch (_: Exception) {
+                // Sessiz arka plan guncellemesi hata verirse kullaniciyi engelleme
             }
         }
     }

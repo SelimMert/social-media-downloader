@@ -26,6 +26,8 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
 
 class DownloaderEngine(
@@ -42,10 +44,46 @@ class DownloaderEngine(
     private val speedRegex = Regex("""at\s+([^\s]+/s)""", RegexOption.IGNORE_CASE)
     private val etaRegex = Regex("""ETA\s+([0-9:]+)""", RegexOption.IGNORE_CASE)
     private val ignoredExtensions = setOf("part", "ytdl", "temp", "tmp", "json", "aria2")
+    private val igShortcodeRegex = Regex("""/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    private val xStatusRegex = Regex("""/status(?:es)?/(\d+)""", RegexOption.IGNORE_CASE)
+
+    private val mobileUserAgent =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     fun fetchPreview(rawUrl: String, settings: AppSettings): MediaPreview {
         val url = UrlUtils.extractUrl(rawUrl)
         val platform = UrlUtils.detectPlatform(url)
+
+        // 1. Once yt-dlp ile dene (YouTube icin gerekirse alternatif client ile otomatik tekrar dener)
+        val ytdlpPreview = tryFetchWithYtDlp(url, platform, settings, useAltYoutubeClient = false)
+            ?: if (platform == PlatformType.YOUTUBE) {
+                tryFetchWithYtDlp(url, platform, settings, useAltYoutubeClient = true)
+            } else {
+                null
+            }
+
+        if (ytdlpPreview != null) return ytdlpPreview
+
+        // 2. Instagram icin cerezsiz herkese acik embed fallback
+        if (platform == PlatformType.INSTAGRAM) {
+            fetchInstagramEmbedFallback(url, settings.videoFormat)?.let { return it }
+        }
+
+        // 3. X (Twitter) icin cerezsiz herkese acik API fallback
+        if (platform == PlatformType.X) {
+            fetchXFallback(url, settings.videoFormat)?.let { return it }
+        }
+
+        // 4. Hicbiri basarili olamadiysa anlasilir hata firlat
+        throw RuntimeException(buildFallbackFailureMessage(platform))
+    }
+
+    private fun tryFetchWithYtDlp(
+        url: String,
+        platform: PlatformType,
+        settings: AppSettings,
+        useAltYoutubeClient: Boolean
+    ): MediaPreview? {
         val request = YoutubeDLRequest(url).apply {
             addOption("--dump-single-json")
             addOption("--no-warnings")
@@ -56,54 +94,207 @@ class DownloaderEngine(
             } else {
                 addOption("--no-playlist")
             }
+            if (platform == PlatformType.YOUTUBE && useAltYoutubeClient) {
+                addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios")
+            }
             applyCookiesIfAvailable(this, settings)
         }
 
-        val response = try {
-            YoutubeDL.getInstance().execute(request, "preview_${System.currentTimeMillis()}", null)
-        } catch (e: Exception) {
-            throw RuntimeException(translateFriendlyError(e.message, platform), e)
+        return try {
+            val response = YoutubeDL.getInstance().execute(request, "preview_${System.currentTimeMillis()}", null)
+            val out = response.out.trim()
+            if (out.isEmpty()) return null
+
+            val jsonStart = out.indexOf('{')
+            val jsonText = if (jsonStart >= 0) out.substring(jsonStart) else out
+            val root = JSONObject(jsonText)
+
+            val entries = root.optJSONArray("entries")
+            val firstEntry = if (entries != null && entries.length() > 0) entries.optJSONObject(0) else null
+
+            val title = root.optString("title").takeIf { it.isNotBlank() }
+                ?: firstEntry?.optString("title").orEmpty().ifBlank { "Medya" }
+            val uploader = root.optString("uploader").takeIf { it.isNotBlank() }
+                ?: root.optString("channel").takeIf { it.isNotBlank() }
+                ?: firstEntry?.optString("uploader").orEmpty()
+            val duration = root.optLong("duration", 0L).takeIf { it > 0L }
+                ?: firstEntry?.optLong("duration", 0L)
+                ?: 0L
+            val thumbnail = root.optString("thumbnail").takeIf { it.isNotBlank() }
+                ?: firstEntry?.optString("thumbnail")?.takeIf { it.isNotBlank() }
+
+            val (videoOptions, audioOptions) = parseFormatOptions(
+                root = firstEntry ?: root,
+                preferredVideoFormat = settings.videoFormat
+            )
+
+            MediaPreview(
+                url = url,
+                title = title,
+                uploader = uploader,
+                durationSeconds = duration,
+                thumbnailUrl = thumbnail,
+                platform = platform,
+                videoOptions = videoOptions,
+                audioOptions = audioOptions
+            )
+        } catch (_: Exception) {
+            null
         }
+    }
 
-        val out = response.out.trim()
-        if (out.isEmpty()) {
-            throw RuntimeException(translateFriendlyError(response.err, platform))
-        }
+    /**
+     * Instagram'in herkese acik /embed/captioned/ sayfasindan cerez gerektirmeden
+     * video URL'si, kapak ve baslik bilgisini ceker.
+     */
+    private fun fetchInstagramEmbedFallback(
+        originalUrl: String,
+        preferredVideoFormat: VideoFormat
+    ): MediaPreview? {
+        val shortcode = igShortcodeRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
+        val embedUrl = "https://www.instagram.com/p/$shortcode/embed/captioned/"
+        val html = httpGetText(embedUrl) ?: return null
 
-        val jsonStart = out.indexOf('{')
-        val jsonText = if (jsonStart >= 0) out.substring(jsonStart) else out
-        val root = JSONObject(jsonText)
+        val videoUrl = extractJsonStringField(html, "video_url")
+            ?: Regex("""<video[^>]+src="([^"]+)"""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.let(::unescapeWebUrl)
+            ?: return null
 
-        // Playlist ise ilk ogeyi veya oynatma listesi basligini goster
-        val entries = root.optJSONArray("entries")
-        val firstEntry = if (entries != null && entries.length() > 0) entries.optJSONObject(0) else null
+        val thumbUrl = extractJsonStringField(html, "display_url")
+            ?: Regex("""class="EmbeddedMediaImage"[^>]+src="([^"]+)"""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.let(::unescapeWebUrl)
 
-        val title = root.optString("title").takeIf { it.isNotBlank() }
-            ?: firstEntry?.optString("title").orEmpty().ifBlank { "Medya" }
-        val uploader = root.optString("uploader").takeIf { it.isNotBlank() }
-            ?: root.optString("channel").takeIf { it.isNotBlank() }
-            ?: firstEntry?.optString("uploader").orEmpty()
-        val duration = root.optLong("duration", 0L).takeIf { it > 0L }
-            ?: firstEntry?.optLong("duration", 0L)
-            ?: 0L
-        val thumbnail = root.optString("thumbnail").takeIf { it.isNotBlank() }
-            ?: firstEntry?.optString("thumbnail")?.takeIf { it.isNotBlank() }
+        val username = extractJsonStringField(html, "username").orEmpty()
+        val caption = Regex("""class="Caption"[^>]*>(.*?)</div>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(html)?.groupValues?.getOrNull(1)
+            ?.replace(Regex("<[^>]+>"), " ")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            ?.take(90)
+            ?.takeIf { it.isNotBlank() }
 
-        val (videoOptions, audioOptions) = parseFormatOptions(
-            root = firstEntry ?: root,
-            preferredVideoFormat = settings.videoFormat
+        val title = caption ?: if (username.isNotBlank()) "Instagram · @$username" else "Instagram Video ($shortcode)"
+
+        val videoOptions = listOf(
+            FormatOption(
+                id = "ig_direct_hd",
+                isAudio = false,
+                title = "Orijinal Kalite (MP4)",
+                subtitle = "Doğrudan video",
+                videoFormat = VideoFormat.MP4,
+                directMediaUrl = videoUrl
+            )
         )
+        val audioOptions = defaultAudioOptions(directMediaUrl = videoUrl)
 
         return MediaPreview(
-            url = url,
+            url = originalUrl,
             title = title,
-            uploader = uploader,
-            durationSeconds = duration,
-            thumbnailUrl = thumbnail,
-            platform = platform,
+            uploader = if (username.isNotBlank()) "@$username" else "Instagram",
+            durationSeconds = 0L,
+            thumbnailUrl = thumbUrl,
+            platform = PlatformType.INSTAGRAM,
             videoOptions = videoOptions,
             audioOptions = audioOptions
         )
+    }
+
+    /**
+     * X (Twitter) herkese acik gonderiler icin cerezsiz JSON fallback.
+     */
+    private fun fetchXFallback(
+        originalUrl: String,
+        preferredVideoFormat: VideoFormat
+    ): MediaPreview? {
+        val statusId = xStatusRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
+        val jsonStr = httpGetText("https://api.vxtwitter.com/Twitter/status/$statusId") ?: return null
+        return try {
+            val root = JSONObject(jsonStr)
+            val mediaArr = root.optJSONArray("media_extended") ?: return null
+            var bestVideoUrl: String? = null
+            var thumbUrl: String? = null
+            var durationSec = 0L
+
+            for (i in 0 until mediaArr.length()) {
+                val m = mediaArr.optJSONObject(i) ?: continue
+                val type = m.optString("type", "")
+                if (type == "video" || type == "gif") {
+                    bestVideoUrl = m.optString("url").takeIf { it.isNotBlank() }
+                    thumbUrl = m.optString("thumbnail_url").takeIf { it.isNotBlank() }
+                    val durMs = m.optLong("duration_millis", 0L)
+                    if (durMs > 0L) durationSec = durMs / 1000L
+                    if (bestVideoUrl != null) break
+                }
+            }
+            if (bestVideoUrl == null) return null
+
+            val author = root.optString("user_screen_name").takeIf { it.isNotBlank() }?.let { "@$it" }
+                ?: root.optString("user_name").orEmpty()
+            val text = root.optString("text").trim().replace(Regex("\\s+"), " ").take(90)
+            val title = text.ifBlank { "X Video ($statusId)" }
+
+            val videoOptions = listOf(
+                FormatOption(
+                    id = "x_direct_hd",
+                    isAudio = false,
+                    title = "Orijinal Kalite (MP4)",
+                    subtitle = preferredVideoFormat.label,
+                    videoFormat = VideoFormat.MP4,
+                    directMediaUrl = bestVideoUrl
+                )
+            )
+            val audioOptions = defaultAudioOptions(directMediaUrl = bestVideoUrl)
+
+            MediaPreview(
+                url = originalUrl,
+                title = title,
+                uploader = author,
+                durationSeconds = durationSec,
+                thumbnailUrl = thumbUrl,
+                platform = PlatformType.X,
+                videoOptions = videoOptions,
+                audioOptions = audioOptions
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun httpGetText(urlStr: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 12_000
+                readTimeout = 15_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", mobileUserAgent)
+                setRequestProperty("Accept", "text/html,application/json,*/*")
+                setRequestProperty("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8")
+            }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun extractJsonStringField(html: String, field: String): String? {
+        val pattern = Regex("""\\?"$field\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]+)*)\\?"""")
+        val raw = pattern.find(html)?.groupValues?.getOrNull(1) ?: return null
+        return unescapeWebUrl(raw).takeIf { it.startsWith("http", ignoreCase = true) || field == "username" }
+    }
+
+    private fun unescapeWebUrl(raw: String): String {
+        return raw
+            .replace("\\u0026", "&")
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+            .replace("\\\"", "\"")
     }
 
     private fun parseFormatOptions(
@@ -158,41 +349,7 @@ class DownloaderEngine(
             defaultVideoOptions(preferredVideoFormat)
         }
 
-        val audioOptions = listOf(
-            FormatOption(
-                id = "a_mp3",
-                isAudio = true,
-                title = "MP3",
-                subtitle = "En iyi ses kalitesi",
-                audioFormat = AudioFormat.MP3,
-                estimatedSizeBytes = bestAudioSize
-            ),
-            FormatOption(
-                id = "a_m4a",
-                isAudio = true,
-                title = "M4A",
-                subtitle = "AAC yüksek uyumluluk",
-                audioFormat = AudioFormat.M4A,
-                estimatedSizeBytes = bestAudioSize
-            ),
-            FormatOption(
-                id = "a_opus",
-                isAudio = true,
-                title = "OPUS",
-                subtitle = "Küçük boyut, net ses",
-                audioFormat = AudioFormat.OPUS,
-                estimatedSizeBytes = bestAudioSize
-            ),
-            FormatOption(
-                id = "a_flac",
-                isAudio = true,
-                title = "FLAC",
-                subtitle = "Kayıpsız ses",
-                audioFormat = AudioFormat.FLAC,
-                estimatedSizeBytes = 0L
-            )
-        )
-
+        val audioOptions = defaultAudioOptions(bestAudioSize = bestAudioSize)
         return videoOptions to audioOptions
     }
 
@@ -218,12 +375,15 @@ class DownloaderEngine(
         )
     }
 
-    fun defaultAudioOptions(): List<FormatOption> {
+    fun defaultAudioOptions(
+        bestAudioSize: Long = 0L,
+        directMediaUrl: String? = null
+    ): List<FormatOption> {
         return listOf(
-            FormatOption("a_mp3", true, "MP3", "En iyi ses kalitesi", audioFormat = AudioFormat.MP3),
-            FormatOption("a_m4a", true, "M4A", "AAC yüksek uyumluluk", audioFormat = AudioFormat.M4A),
-            FormatOption("a_opus", true, "OPUS", "Küçük boyut, net ses", audioFormat = AudioFormat.OPUS),
-            FormatOption("a_flac", true, "FLAC", "Kayıpsız ses", audioFormat = AudioFormat.FLAC)
+            FormatOption("a_mp3", true, "MP3", "En iyi ses kalitesi", audioFormat = AudioFormat.MP3, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl),
+            FormatOption("a_m4a", true, "M4A", "AAC yüksek uyumluluk", audioFormat = AudioFormat.M4A, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl),
+            FormatOption("a_opus", true, "OPUS", "Küçük boyut, net ses", audioFormat = AudioFormat.OPUS, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl),
+            FormatOption("a_flac", true, "FLAC", "Kayıpsız ses", audioFormat = AudioFormat.FLAC, estimatedSizeBytes = 0L, directMediaUrl = directMediaUrl)
         )
     }
 
@@ -257,7 +417,7 @@ class DownloaderEngine(
         val formatLabel = if (effectiveMode == DownloadMode.AUDIO) {
             effectiveAudioFormat.label
         } else {
-            val q = if (effectiveHeight != null) "${effectiveHeight}p" else "En İyi"
+            val q = if (effectiveHeight != null) "${effectiveHeight}p" else "Orijinal"
             "${effectiveVideoFormat.label} · $q"
         }
         val subFolder = if (settings.organizeByPlatform) {
@@ -267,55 +427,202 @@ class DownloaderEngine(
         }
 
         try {
-            val request = YoutubeDLRequest(url).apply {
-                addOption("--newline")
-                addOption("--no-warnings")
-                addOption("--no-mtime")
-                addOption("--restrict-filenames")
-                addOption("--retries", "10")
-                addOption("--fragment-retries", "10")
-                addOption("--concurrent-fragments", "4")
-                addOption("-o", File(workDir, "%(title).120s [%(id)s].%(ext)s").absolutePath)
+            // Dogrudan MP4 URL'si hazirsa (Instagram/X cerezsiz fallback) direkt indir
+            val directUrl = selectedOption?.directMediaUrl
+            if (!directUrl.isNullOrBlank() && effectiveMode == DownloadMode.VIDEO) {
+                val safeTitle = sanitizeFileName(knownTitle?.ifBlank { null } ?: "${platform.folderName}_video")
+                val outFile = File(workDir, "$safeTitle.mp4")
+                downloadDirectHttp(directUrl, outFile, onProgress)
+                return finalizeProducedFiles(
+                    files = listOf(outFile),
+                    originalUrl = url,
+                    platform = platform,
+                    effectiveMode = effectiveMode,
+                    formatLabel = formatLabel,
+                    subFolder = subFolder,
+                    knownTitle = knownTitle,
+                    onProgress = onProgress
+                )
+            }
 
-                if (settings.downloadPlaylist) {
-                    addOption("--yes-playlist")
-                } else {
-                    addOption("--no-playlist")
+            // yt-dlp ile indir (gerekirse directUrl'den ses cikar veya YouTube/IG/X fallback dene)
+            val targetUrl = if (!directUrl.isNullOrBlank()) directUrl else url
+            val firstError = executeYtDlpDownload(
+                targetUrl = targetUrl,
+                workDir = workDir,
+                platform = platform,
+                settings = settings,
+                effectiveMode = effectiveMode,
+                effectiveVideoFormat = effectiveVideoFormat,
+                effectiveAudioFormat = effectiveAudioFormat,
+                effectiveHeight = effectiveHeight,
+                processId = processId,
+                useAltYoutubeClient = false,
+                onProgress = onProgress
+            )
+
+            if (firstError != null) {
+                workDir.listFiles()?.forEach { it.deleteRecursively() }
+
+                // YouTube icin alternatif client ile cerezsiz otomatik tekrar dene
+                var resolved = false
+                if (platform == PlatformType.YOUTUBE) {
+                    onProgress(DownloadProgress(0f, "", "", "Alternatif bağlantı deneniyor..."))
+                    val retryErr = executeYtDlpDownload(
+                        targetUrl = targetUrl,
+                        workDir = workDir,
+                        platform = platform,
+                        settings = settings,
+                        effectiveMode = effectiveMode,
+                        effectiveVideoFormat = effectiveVideoFormat,
+                        effectiveAudioFormat = effectiveAudioFormat,
+                        effectiveHeight = effectiveHeight,
+                        processId = processId,
+                        useAltYoutubeClient = true,
+                        onProgress = onProgress
+                    )
+                    resolved = (retryErr == null)
                 }
 
-                if (effectiveMode == DownloadMode.AUDIO) {
-                    addOption("-x")
-                    addOption("--audio-format", effectiveAudioFormat.ext)
-                    addOption("--audio-quality", "0")
-                    if (settings.embedThumbnail &&
-                        (effectiveAudioFormat.ext == "mp3" || effectiveAudioFormat.ext == "m4a" || effectiveAudioFormat.ext == "flac")
-                    ) {
-                        addOption("--embed-thumbnail")
+                // Instagram veya X icin cerezsiz dogrudan fallback
+                if (!resolved && (platform == PlatformType.INSTAGRAM || platform == PlatformType.X)) {
+                    onProgress(DownloadProgress(0f, "", "", "Doğrudan kaynak aranıyor..."))
+                    val fallbackPreview = when (platform) {
+                        PlatformType.INSTAGRAM -> fetchInstagramEmbedFallback(url, effectiveVideoFormat)
+                        PlatformType.X -> fetchXFallback(url, effectiveVideoFormat)
+                        else -> null
                     }
-                    addOption("--add-metadata")
-                } else {
-                    val ext = effectiveVideoFormat.ext
-                    val selector = if (effectiveHeight != null) {
-                        "bestvideo[height<=$effectiveHeight][ext=$ext]+bestaudio/bestvideo[height<=$effectiveHeight]+bestaudio/best[height<=$effectiveHeight]/best"
-                    } else {
-                        "bestvideo[ext=$ext]+bestaudio/bestvideo+bestaudio/best"
-                    }
-                    addOption("-f", selector)
-                    addOption("--merge-output-format", ext)
-                    if (settings.subtitleOption.code != null) {
-                        addOption("--write-subs")
-                        addOption("--write-auto-subs")
-                        addOption("--sub-langs", settings.subtitleOption.code)
-                        if (ext == "mp4" || ext == "mkv") {
-                            addOption("--embed-subs")
+                    val fallbackUrl = fallbackPreview?.videoOptions?.firstOrNull()?.directMediaUrl
+                    if (!fallbackUrl.isNullOrBlank()) {
+                        if (effectiveMode == DownloadMode.VIDEO) {
+                            val safeTitle = sanitizeFileName(knownTitle ?: fallbackPreview.title)
+                            val outFile = File(workDir, "$safeTitle.mp4")
+                            downloadDirectHttp(fallbackUrl, outFile, onProgress)
+                            resolved = true
+                        } else {
+                            val audioErr = executeYtDlpDownload(
+                                targetUrl = fallbackUrl,
+                                workDir = workDir,
+                                platform = platform,
+                                settings = settings,
+                                effectiveMode = DownloadMode.AUDIO,
+                                effectiveVideoFormat = effectiveVideoFormat,
+                                effectiveAudioFormat = effectiveAudioFormat,
+                                effectiveHeight = null,
+                                processId = processId,
+                                useAltYoutubeClient = false,
+                                onProgress = onProgress
+                            )
+                            resolved = (audioErr == null)
                         }
                     }
                 }
 
-                applyCookiesIfAvailable(this, settings)
+                if (!resolved) {
+                    throw RuntimeException(translateFriendlyError(firstError, platform))
+                }
             }
 
-            var lastPercent = 0f
+            val producedFiles = workDir.walkTopDown()
+                .filter { it.isFile && it.length() > 0L }
+                .filter { it.extension.lowercase(Locale.ROOT) !in ignoredExtensions }
+                .sortedByDescending { it.lastModified() }
+                .toList()
+
+            if (producedFiles.isEmpty()) {
+                throw RuntimeException(buildFallbackFailureMessage(platform))
+            }
+
+            return finalizeProducedFiles(
+                files = producedFiles,
+                originalUrl = url,
+                platform = platform,
+                effectiveMode = effectiveMode,
+                formatLabel = formatLabel,
+                subFolder = subFolder,
+                knownTitle = knownTitle,
+                onProgress = onProgress
+            )
+        } catch (e: CanceledException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: InterruptedException) {
+            throw CancellationException("İndirme iptal edildi.")
+        } catch (e: Exception) {
+            throw RuntimeException(translateFriendlyError(e.message, platform), e)
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    private fun executeYtDlpDownload(
+        targetUrl: String,
+        workDir: File,
+        platform: PlatformType,
+        settings: AppSettings,
+        effectiveMode: DownloadMode,
+        effectiveVideoFormat: VideoFormat,
+        effectiveAudioFormat: AudioFormat,
+        effectiveHeight: Int?,
+        processId: String,
+        useAltYoutubeClient: Boolean,
+        onProgress: (DownloadProgress) -> Unit
+    ): String? {
+        val request = YoutubeDLRequest(targetUrl).apply {
+            addOption("--newline")
+            addOption("--no-warnings")
+            addOption("--no-mtime")
+            addOption("--restrict-filenames")
+            addOption("--retries", "10")
+            addOption("--fragment-retries", "10")
+            addOption("--concurrent-fragments", "4")
+            addOption("-o", File(workDir, "%(title).120s [%(id)s].%(ext)s").absolutePath)
+
+            if (settings.downloadPlaylist) {
+                addOption("--yes-playlist")
+            } else {
+                addOption("--no-playlist")
+            }
+
+            if (platform == PlatformType.YOUTUBE && useAltYoutubeClient) {
+                addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios")
+            }
+
+            if (effectiveMode == DownloadMode.AUDIO) {
+                addOption("-x")
+                addOption("--audio-format", effectiveAudioFormat.ext)
+                addOption("--audio-quality", "0")
+                if (settings.embedThumbnail &&
+                    (effectiveAudioFormat.ext == "mp3" || effectiveAudioFormat.ext == "m4a" || effectiveAudioFormat.ext == "flac")
+                ) {
+                    addOption("--embed-thumbnail")
+                }
+                addOption("--add-metadata")
+            } else {
+                val ext = effectiveVideoFormat.ext
+                val selector = if (effectiveHeight != null) {
+                    "bestvideo[height<=$effectiveHeight][ext=$ext]+bestaudio/bestvideo[height<=$effectiveHeight]+bestaudio/best[height<=$effectiveHeight]/best"
+                } else {
+                    "bestvideo[ext=$ext]+bestaudio/bestvideo+bestaudio/best"
+                }
+                addOption("-f", selector)
+                addOption("--merge-output-format", ext)
+                if (settings.subtitleOption.code != null) {
+                    addOption("--write-subs")
+                    addOption("--write-auto-subs")
+                    addOption("--sub-langs", settings.subtitleOption.code)
+                    if (ext == "mp4" || ext == "mkv") {
+                        addOption("--embed-subs")
+                    }
+                }
+            }
+
+            applyCookiesIfAvailable(this, settings)
+        }
+
+        var lastPercent = 0f
+        return try {
             val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
                 val cleanLine = line.trim()
                 val safePercent = if (progress >= 0f) {
@@ -332,14 +639,13 @@ class DownloaderEngine(
                 }
                 val status = when {
                     cleanLine.contains("[Merger]", ignoreCase = true) ||
-                        cleanLine.contains("Merging formats", ignoreCase = true) -> "Video ve ses birleştiriliyor..."
-                    cleanLine.contains("[ExtractAudio]", ignoreCase = true) -> "Ses dosyası dönüştürülüyor..."
-                    cleanLine.contains("[EmbedThumbnail]", ignoreCase = true) -> "Kapak görseli ekleniyor..."
-                    cleanLine.contains("[EmbedSubtitle]", ignoreCase = true) -> "Altyazı gömülüyor..."
+                        cleanLine.contains("Merging formats", ignoreCase = true) -> "Birleştiriliyor..."
+                    cleanLine.contains("[ExtractAudio]", ignoreCase = true) -> "Sese dönüştürülüyor..."
+                    cleanLine.contains("[EmbedThumbnail]", ignoreCase = true) -> "Kapak ekleniyor..."
+                    cleanLine.contains("[EmbedSubtitle]", ignoreCase = true) -> "Altyazı ekleniyor..."
                     cleanLine.contains("[download]", ignoreCase = true) && safePercent >= 99.5f -> "Tamamlanıyor..."
                     cleanLine.contains("[download]", ignoreCase = true) -> "İndiriliyor..."
-                    cleanLine.isNotEmpty() -> "Hazırlanıyor..."
-                    else -> "İndiriliyor..."
+                    else -> "Hazırlanıyor..."
                 }
 
                 onProgress(
@@ -351,61 +657,118 @@ class DownloaderEngine(
                     )
                 )
             }
-
-            val producedFiles = workDir.walkTopDown()
-                .filter { it.isFile && it.length() > 0L }
-                .filter { it.extension.lowercase(Locale.ROOT) !in ignoredExtensions }
-                .sortedByDescending { it.lastModified() }
-                .toList()
-
-            if (producedFiles.isEmpty()) {
-                val hint = translateFriendlyError(response.err.ifBlank { response.out }, platform)
-                throw RuntimeException(hint)
-            }
-
-            onProgress(
-                DownloadProgress(
-                    percent = 100f,
-                    speedText = "",
-                    etaText = "",
-                    statusLine = "İndirilenler klasörüne kaydediliyor..."
-                )
-            )
-
-            val historyItems = mutableListOf<HistoryItem>()
-            for (file in producedFiles) {
-                val mimeType = guessMimeType(file.name, effectiveMode)
-                val savedUri = publishToDownloads(file, subFolder, mimeType)
-                val itemTitle = if (producedFiles.size == 1 && !knownTitle.isNullOrBlank()) {
-                    knownTitle
-                } else {
-                    file.nameWithoutExtension
-                }
-                historyItems += HistoryItem(
-                    title = itemTitle,
-                    url = url,
-                    platform = platform,
-                    formatLabel = formatLabel,
-                    fileSizeBytes = file.length(),
-                    fileUri = savedUri?.toString(),
-                    mimeType = mimeType
-                )
-            }
-
-            return DownloadResult(
-                historyItems = historyItems,
-                savedCount = historyItems.size,
-                lastFolderLabel = "Downloads/$subFolder"
-            )
+            val hasFiles = workDir.walkTopDown()
+                .any { it.isFile && it.length() > 0L && it.extension.lowercase(Locale.ROOT) !in ignoredExtensions }
+            if (hasFiles) null else response.err.ifBlank { response.out }.ifBlank { "Dosya indirilemedi." }
         } catch (e: CanceledException) {
             throw e
-        } catch (_: InterruptedException) {
-            throw CancellationException("İndirme iptal edildi.")
+        } catch (e: InterruptedException) {
+            throw e
         } catch (e: Exception) {
-            throw RuntimeException(translateFriendlyError(e.message, platform), e)
-        } finally {
-            workDir.deleteRecursively()
+            e.message ?: "İndirme hatası."
         }
+    }
+
+    private fun downloadDirectHttp(
+        mediaUrl: String,
+        targetFile: File,
+        onProgress: (DownloadProgress) -> Unit
+    ) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", mobileUserAgent)
+            }
+            if (conn.responseCode !in 200..299) {
+                throw RuntimeException("Medya sunucusu yanıt vermedi (HTTP ${conn.responseCode}).")
+            }
+            val totalBytes = conn.contentLengthLong
+            var downloaded = 0L
+            val startMs = System.currentTimeMillis()
+            var lastEmitMs = 0L
+
+            conn.inputStream.use { input ->
+                targetFile.outputStream().use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        if (Thread.currentThread().isInterrupted) {
+                            throw InterruptedException()
+                        }
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 200L) {
+                            lastEmitMs = now
+                            val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.1)
+                            val bps = (downloaded / elapsedSec).toLong()
+                            val pct = if (totalBytes > 0L) ((downloaded * 100f) / totalBytes).coerceIn(0f, 100f) else 0f
+                            val etaSec = if (totalBytes > 0L && bps > 0L) (totalBytes - downloaded) / bps else 0L
+                            onProgress(
+                                DownloadProgress(
+                                    percent = pct,
+                                    speedText = "${UrlUtils.formatBytes(bps)}/s",
+                                    etaText = if (etaSec > 0L) UrlUtils.formatDuration(etaSec) else "",
+                                    statusLine = "İndiriliyor..."
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            if (targetFile.length() <= 0L) {
+                throw RuntimeException("İndirilen dosya boş.")
+            }
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun finalizeProducedFiles(
+        files: List<File>,
+        originalUrl: String,
+        platform: PlatformType,
+        effectiveMode: DownloadMode,
+        formatLabel: String,
+        subFolder: String,
+        knownTitle: String?,
+        onProgress: (DownloadProgress) -> Unit
+    ): DownloadResult {
+        onProgress(DownloadProgress(100f, "", "", "Kaydediliyor..."))
+        val historyItems = mutableListOf<HistoryItem>()
+        for (file in files) {
+            val mimeType = guessMimeType(file.name, effectiveMode)
+            val savedUri = publishToDownloads(file, subFolder, mimeType)
+            val itemTitle = if (files.size == 1 && !knownTitle.isNullOrBlank()) {
+                knownTitle
+            } else {
+                file.nameWithoutExtension
+            }
+            historyItems += HistoryItem(
+                title = itemTitle,
+                url = originalUrl,
+                platform = platform,
+                formatLabel = formatLabel,
+                fileSizeBytes = file.length(),
+                fileUri = savedUri?.toString(),
+                mimeType = mimeType
+            )
+        }
+        return DownloadResult(
+            historyItems = historyItems,
+            savedCount = historyItems.size,
+            lastFolderLabel = "Downloads/$subFolder"
+        )
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val cleaned = raw.replace(Regex("""[\\/:*?"<>|\r\n]+"""), "_").trim().take(90)
+        return cleaned.ifBlank { "medya_${System.currentTimeMillis()}" }
     }
 
     fun cancel(processId: String) {
@@ -504,31 +867,34 @@ class DownloaderEngine(
         }
     }
 
+    private fun buildFallbackFailureMessage(platform: PlatformType): String {
+        return when (platform) {
+            PlatformType.INSTAGRAM -> "Bu Instagram içeriği gizli hesapta veya erişime kapalı olabilir."
+            PlatformType.X -> "Bu X gönderisi korumalı veya video içermiyor olabilir."
+            PlatformType.YOUTUBE -> "Video alınamadı. Ayarlar'dan yt-dlp Güncelle yapıp tekrar dene."
+            else -> "İçerik indirilemedi. Bağlantıyı kontrol edip tekrar dene."
+        }
+    }
+
     private fun translateFriendlyError(rawMessage: String?, platform: PlatformType): String {
         val raw = rawMessage.orEmpty().trim()
         val lower = raw.lowercase(Locale.ROOT)
 
         return when {
+            lower.contains("private") || lower.contains("protected") ->
+                "Bu içerik gizli hesapta veya korumalı olduğu için indirilemiyor."
+
             lower.contains("login") || lower.contains("cookies") ||
                 lower.contains("empty media response") || lower.contains("not granting access") ||
-                lower.contains("rate-limit reached") || lower.contains("sign in to confirm") -> {
-                val hint = if (platform == PlatformType.INSTAGRAM || platform == PlatformType.X) {
-                    "Ayarlar > Çerez Dosyası (cookies.txt) ekleyerek tekrar dene."
-                } else {
-                    "Bu içerik giriş gerektirebilir; Ayarlar'dan cookies.txt ekleyebilirsin."
-                }
-                "Giriş veya doğrulama gerekiyor. $hint"
-            }
-
-            lower.contains("private") || lower.contains("protected") ->
-                "Bu içerik gizli veya korumalı olduğu için indirilemiyor."
+                lower.contains("rate-limit reached") || lower.contains("sign in to confirm") ->
+                buildFallbackFailureMessage(platform)
 
             lower.contains("video unavailable") || lower.contains("not found") ||
                 lower.contains("404") || lower.contains("has been removed") ->
                 "İçerik bulunamadı, silinmiş veya artık erişilebilir değil."
 
             lower.contains("age-restricted") || lower.contains("age restricted") ->
-                "Yaş kısıtlamalı içerik. Ayarlar'dan cookies.txt ekleyip tekrar dene."
+                "Bu içerik yaş kısıtlamalı olduğu için doğrudan indirilemiyor."
 
             lower.contains("geo") || lower.contains("not available in your country") ->
                 "Bu içerik bulunduğun bölgede kullanılamıyor."
@@ -537,7 +903,7 @@ class DownloaderEngine(
                 "Bu içerik DRM korumalı olduğu için indirilemez."
 
             lower.contains("unsupported url") ->
-                "Bu bağlantı desteklenmiyor. Geçerli bir video veya gönderi bağlantısı gir."
+                "Bu bağlantı desteklenmiyor. Geçerli bir video bağlantısı gir."
 
             lower.contains("unable to resolve host") || lower.contains("network") ||
                 lower.contains("timed out") || lower.contains("connection") ->
@@ -550,10 +916,10 @@ class DownloaderEngine(
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
                     ?: raw.lineSequence().lastOrNull()?.trim().orEmpty()
-                "İndirme hatası: ${firstLine.take(180)}"
+                "İndirme hatası: ${firstLine.take(160)}"
             }
 
-            else -> "Bilinmeyen bir hata oluştu. Bağlantıyı kontrol edip tekrar dene."
+            else -> buildFallbackFailureMessage(platform)
         }
     }
 }

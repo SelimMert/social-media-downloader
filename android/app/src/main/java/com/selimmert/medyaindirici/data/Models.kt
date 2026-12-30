@@ -72,7 +72,8 @@ data class FormatOption(
     val videoHeight: Int? = null,
     val videoFormat: VideoFormat? = null,
     val audioFormat: AudioFormat? = null,
-    val estimatedSizeBytes: Long = 0L
+    val estimatedSizeBytes: Long = 0L,
+    val directMediaUrl: String? = null
 )
 
 data class MediaPreview(
@@ -84,6 +85,19 @@ data class MediaPreview(
     val platform: PlatformType,
     val videoOptions: List<FormatOption> = emptyList(),
     val audioOptions: List<FormatOption> = emptyList()
+)
+
+data class ActiveDownloadTask(
+    val id: String,
+    val url: String,
+    val title: String,
+    val platform: PlatformType,
+    val formatLabel: String,
+    val percent: Float = 0f,
+    val speedText: String = "",
+    val etaText: String = "",
+    val statusLine: String = "Sırada...",
+    val isQueued: Boolean = true
 )
 
 data class HistoryItem(
