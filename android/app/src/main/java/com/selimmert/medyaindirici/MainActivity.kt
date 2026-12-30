@@ -101,8 +101,9 @@ class MainActivity : ComponentActivity() {
     private fun handleShareIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+            val autoTest = intent.getBooleanExtra("auto_download_test", false)
             if (!sharedText.isNullOrBlank()) {
-                viewModel.handleSharedText(sharedText)
+                viewModel.handleSharedText(sharedText, autoDownloadTest = autoTest)
             }
         }
     }

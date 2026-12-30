@@ -2,6 +2,7 @@ package com.selimmert.medyaindirici
 
 import android.app.Application
 import android.content.Context
+import android.util.Log
 import com.selimmert.medyaindirici.data.EngineState
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -35,18 +36,41 @@ class MedyaApp : Application() {
             try {
                 YoutubeDL.getInstance().init(applicationContext)
                 FFmpeg.getInstance().init(applicationContext)
+
+                val prefs = getSharedPreferences(PREFS_META, Context.MODE_PRIVATE)
+                val lastUpdate = prefs.getLong(KEY_LAST_UPDATE, 0L)
+
+                // Ilk kurulumda (gomulu yt-dlp eski oldugu icin) Hazir olmadan hemen guncelle
+                if (lastUpdate == 0L) {
+                    try {
+                        Log.i(TAG, "Ilk acilis: yt-dlp guncelleniyor...")
+                        val status = YoutubeDL.getInstance().updateYoutubeDL(applicationContext, UpdateChannel.STABLE)
+                        Log.i(TAG, "Ilk acilis yt-dlp guncelleme sonucu: $status")
+                        prefs.edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Ilk acilis yt-dlp guncelleme uyarisi: ${e.message}")
+                    }
+                }
+
                 val version = try {
                     YoutubeDL.getInstance().version(applicationContext)
                 } catch (_: Exception) {
                     null
                 }
+                Log.i(TAG, "Motor hazir. yt-dlp surumu: $version")
                 _engineState.value = EngineState.Ready(version)
-                autoUpdateYtDlpIfDue()
+
+                // Sonraki acilislarda 24 saatte bir arka planda sessizce guncelle
+                if (lastUpdate != 0L) {
+                    autoUpdateYtDlpIfDue(prefs, lastUpdate)
+                }
             } catch (e: YoutubeDLException) {
+                Log.e(TAG, "YoutubeDL init hatasi", e)
                 _engineState.value = EngineState.Error(
                     e.message ?: "İndirme motoru başlatılamadı."
                 )
             } catch (e: Exception) {
+                Log.e(TAG, "Motor init hatasi", e)
                 _engineState.value = EngineState.Error(
                     e.message ?: "Beklenmeyen başlatma hatası."
                 )
@@ -54,22 +78,15 @@ class MedyaApp : Application() {
         }
     }
 
-    /**
-     * Ilk acilista veya 24 saatte bir yt-dlp motorunu arka planda sessizce gunceller;
-     * boylece YouTube / Instagram / X / TikTok extractor'lari hep guncel kalir.
-     */
-    private fun autoUpdateYtDlpIfDue() {
+    private fun autoUpdateYtDlpIfDue(prefs: android.content.SharedPreferences, lastCheck: Long) {
         appScope.launch {
             try {
-                // Ilk acilistaki kullanici islemini yavaslatmamak icin 15 sn bekle
-                delay(15_000L)
-                val prefs = getSharedPreferences("medya_engine_meta", Context.MODE_PRIVATE)
-                val lastCheck = prefs.getLong("last_ytdlp_update_ms", 0L)
                 val now = System.currentTimeMillis()
                 if (now - lastCheck < 24L * 60L * 60L * 1000L) return@launch
-
-                prefs.edit().putLong("last_ytdlp_update_ms", now).apply()
-                YoutubeDL.getInstance().updateYoutubeDL(applicationContext, UpdateChannel.STABLE)
+                delay(12_000L)
+                val status = YoutubeDL.getInstance().updateYoutubeDL(applicationContext, UpdateChannel.STABLE)
+                Log.i(TAG, "Arka plan yt-dlp guncelleme: $status")
+                prefs.edit().putLong(KEY_LAST_UPDATE, System.currentTimeMillis()).apply()
                 val updatedVersion = try {
                     YoutubeDL.getInstance().version(applicationContext)
                 } catch (_: Exception) {
@@ -78,8 +95,8 @@ class MedyaApp : Application() {
                 if (updatedVersion != null) {
                     _engineState.value = EngineState.Ready(updatedVersion)
                 }
-            } catch (_: Exception) {
-                // Sessiz arka plan guncellemesi hata verirse kullaniciyi engelleme
+            } catch (e: Exception) {
+                Log.w(TAG, "Arka plan guncelleme atlandi: ${e.message}")
             }
         }
     }
@@ -95,5 +112,11 @@ class MedyaApp : Application() {
             }
             _engineState.value = EngineState.Ready(version)
         }
+    }
+
+    companion object {
+        private const val TAG = "MedyaEngine"
+        private const val PREFS_META = "medya_engine_meta"
+        private const val KEY_LAST_UPDATE = "last_ytdlp_update_ms"
     }
 }

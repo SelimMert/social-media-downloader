@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import android.webkit.MimeTypeMap
 import com.selimmert.medyaindirici.data.AppSettings
 import com.selimmert.medyaindirici.data.AudioFormat
@@ -124,7 +125,7 @@ class DownloaderEngine(
                 addOption("--no-playlist")
             }
             if (platform == PlatformType.YOUTUBE && useAltYoutubeClient) {
-                addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios")
+                addOption("--extractor-args", "youtube:player_client=android_vr")
             }
             applyCookiesIfAvailable(this, settings)
         }
@@ -132,7 +133,10 @@ class DownloaderEngine(
         return try {
             val response = YoutubeDL.getInstance().execute(request, "preview_${System.currentTimeMillis()}", null)
             val out = response.out.trim()
-            if (out.isEmpty()) return null
+            if (out.isEmpty()) {
+                Log.w("MedyaEngine", "Preview bos cikti (alt=$useAltYoutubeClient): ${response.err.take(300)}")
+                return null
+            }
 
             val jsonStart = out.indexOf('{')
             val jsonText = if (jsonStart >= 0) out.substring(jsonStart) else out
@@ -511,6 +515,32 @@ class DownloaderEngine(
                         onProgress = onProgress
                     )
                     resolved = (retryErr == null)
+
+                    // Hala basarisizsa yt-dlp motorunu guncelleyip son kez dene
+                    if (!resolved) {
+                        onProgress(DownloadProgress(0f, "", "", "Motor güncelleniyor..."))
+                        try {
+                            val upd = YoutubeDL.getInstance().updateYoutubeDL(context, UpdateChannel.STABLE)
+                            Log.i("MedyaEngine", "YouTube self-heal guncelleme: $upd")
+                        } catch (e: Exception) {
+                            Log.w("MedyaEngine", "Self-heal guncelleme hatasi: ${e.message}")
+                        }
+                        workDir.listFiles()?.forEach { it.deleteRecursively() }
+                        val finalErr = executeYtDlpDownload(
+                            targetUrl = targetUrl,
+                            workDir = workDir,
+                            platform = platform,
+                            settings = settings,
+                            effectiveMode = effectiveMode,
+                            effectiveVideoFormat = effectiveVideoFormat,
+                            effectiveAudioFormat = effectiveAudioFormat,
+                            effectiveHeight = effectiveHeight,
+                            processId = processId,
+                            useAltYoutubeClient = false,
+                            onProgress = onProgress
+                        )
+                        resolved = (finalErr == null)
+                    }
                 }
 
                 // Instagram veya X icin cerezsiz dogrudan fallback
@@ -619,7 +649,7 @@ class DownloaderEngine(
             }
 
             if (platform == PlatformType.YOUTUBE && useAltYoutubeClient) {
-                addOption("--extractor-args", "youtube:player_client=android_vr,tv_embedded,ios")
+                addOption("--extractor-args", "youtube:player_client=android_vr")
             }
 
             if (effectiveMode == DownloadMode.AUDIO) {
@@ -634,10 +664,19 @@ class DownloaderEngine(
                 addOption("--add-metadata")
             } else {
                 val ext = effectiveVideoFormat.ext
-                val selector = if (effectiveHeight != null) {
-                    "bestvideo[height<=$effectiveHeight][ext=$ext]+bestaudio/bestvideo[height<=$effectiveHeight]+bestaudio/best[height<=$effectiveHeight]/best"
+                // MP4 icin once m4a (AAC) ses tercih et -> FFmpeg yeniden kodlamadan aninda birlestirir
+                val selector = if (ext == "mp4") {
+                    if (effectiveHeight != null) {
+                        "bestvideo[height<=$effectiveHeight][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=$effectiveHeight]+bestaudio/best[height<=$effectiveHeight]/best"
+                    } else {
+                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                    }
                 } else {
-                    "bestvideo[ext=$ext]+bestaudio/bestvideo+bestaudio/best"
+                    if (effectiveHeight != null) {
+                        "bestvideo[height<=$effectiveHeight][ext=$ext]+bestaudio/bestvideo[height<=$effectiveHeight]+bestaudio/best[height<=$effectiveHeight]/best"
+                    } else {
+                        "bestvideo[ext=$ext]+bestaudio/bestvideo+bestaudio/best"
+                    }
                 }
                 addOption("-f", selector)
                 addOption("--merge-output-format", ext)
@@ -708,6 +747,7 @@ class DownloaderEngine(
         } catch (e: InterruptedException) {
             throw e
         } catch (e: Exception) {
+            Log.e("MedyaEngine", "yt-dlp hata (alt=$useAltYoutubeClient, url=$targetUrl): ${e.message}")
             e.message ?: "İndirme hatası."
         }
     }

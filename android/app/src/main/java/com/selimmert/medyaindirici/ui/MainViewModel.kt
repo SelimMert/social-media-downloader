@@ -140,7 +140,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun handleSharedText(text: String) {
+    fun handleSharedText(text: String, autoDownloadTest: Boolean = false) {
         val extracted = UrlUtils.extractUrl(text)
         if (extracted.isNotBlank()) {
             _uiState.update {
@@ -150,6 +150,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             onUrlChanged(extracted, immediateFetch = true)
+            if (autoDownloadTest) {
+                viewModelScope.launch {
+                    // Motor hazir olana kadar bekle (en fazla 45 sn)
+                    var waited = 0
+                    while (_uiState.value.engineState !is EngineState.Ready && waited < 450) {
+                        delay(100L)
+                        waited++
+                    }
+                    if (_uiState.value.engineState is EngineState.Ready) {
+                        val opt = FormatOption(
+                            id = "test_720",
+                            isAudio = false,
+                            title = "HD (720p)",
+                            subtitle = "MP4",
+                            videoHeight = 720,
+                            videoFormat = VideoFormat.MP4
+                        )
+                        downloadOption(opt)
+                    }
+                }
+            }
         }
     }
 
