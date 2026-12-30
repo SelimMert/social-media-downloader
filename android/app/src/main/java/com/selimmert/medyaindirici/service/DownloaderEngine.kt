@@ -47,6 +47,10 @@ class DownloaderEngine(
     private val ignoredExtensions = setOf("part", "ytdl", "temp", "tmp", "json", "aria2")
     private val igShortcodeRegex = Regex("""/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
     private val xStatusRegex = Regex("""/status(?:es)?/(\d+)""", RegexOption.IGNORE_CASE)
+    private val ytIdRegex = Regex(
+        """(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|embed/|live/)|youtu\.be/)([A-Za-z0-9_-]{11})""",
+        RegexOption.IGNORE_CASE
+    )
 
     private val mobileUserAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -60,22 +64,33 @@ class DownloaderEngine(
         previewCache[cacheKey]?.let { return it }
 
         val hasCookies = !settings.cookiesFileName.isNullOrBlank()
+        val startMs = System.currentTimeMillis()
 
-        // 1. Instagram & X icin hizli HTTP onizleme (yt-dlp Python baslatmadan ~0.3 sn)
-        if (!hasCookies && platform == PlatformType.INSTAGRAM) {
-            fetchInstagramEmbedFallback(url, settings.videoFormat)?.let {
-                previewCache[cacheKey] = it
-                return it
-            }
-        }
-        if (!hasCookies && platform == PlatformType.X) {
-            fetchXFallback(url, settings.videoFormat)?.let {
-                previewCache[cacheKey] = it
-                return it
-            }
+        // 1. Sub-second native HTTP onizleme (Python / yt-dlp baslatmadan ~0.3 sn!)
+        val fastPreview = when (platform) {
+            PlatformType.YOUTUBE -> if (!settings.downloadPlaylist) {
+                fetchYouTubeFast(url, settings.videoFormat)
+            } else null
+
+            PlatformType.INSTAGRAM -> if (!hasCookies) {
+                fetchInstagramEmbedFallback(url, settings.videoFormat)
+            } else null
+
+            PlatformType.X -> if (!hasCookies) {
+                fetchXFallback(url, settings.videoFormat)
+            } else null
+
+            PlatformType.TIKTOK -> fetchTikTokFast(url, settings.videoFormat)
+            PlatformType.OTHER -> null
         }
 
-        // 2. yt-dlp ile cek (YouTube gerekirse alternatif client ile otomatik tekrar dener)
+        if (fastPreview != null) {
+            Log.i("MedyaEngine", "Hizli onizleme ($platform): ${System.currentTimeMillis() - startMs} ms")
+            previewCache[cacheKey] = fastPreview
+            return fastPreview
+        }
+
+        // 2. Native hizli yol yetersizse yt-dlp ile cek
         val ytdlpPreview = tryFetchWithYtDlp(url, platform, settings, useAltYoutubeClient = false)
             ?: if (platform == PlatformType.YOUTUBE) {
                 tryFetchWithYtDlp(url, platform, settings, useAltYoutubeClient = true)
@@ -84,6 +99,7 @@ class DownloaderEngine(
             }
 
         if (ytdlpPreview != null) {
+            Log.i("MedyaEngine", "yt-dlp onizleme ($platform): ${System.currentTimeMillis() - startMs} ms")
             previewCache[cacheKey] = ytdlpPreview
             return ytdlpPreview
         }
@@ -103,6 +119,205 @@ class DownloaderEngine(
         }
 
         throw RuntimeException(buildFallbackFailureMessage(platform))
+    }
+
+    /**
+     * YouTube InnerTube ANDROID_VR API ile Python baslatmadan ~0.3 sn icinde
+     * baslik, kanal, sure, kapak ve gercek video kalitelerini + dosya boyutlarini ceker.
+     */
+    private fun fetchYouTubeFast(
+        originalUrl: String,
+        preferredVideoFormat: VideoFormat
+    ): MediaPreview? {
+        val videoId = ytIdRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
+        val payload = """{"videoId":"$videoId","context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","androidSdkVersion":34,"hl":"tr","gl":"TR"}}}"""
+        val jsonText = httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload)
+        if (jsonText != null) {
+            try {
+                val root = JSONObject(jsonText)
+                val status = root.optJSONObject("playabilityStatus")?.optString("status", "")
+                val details = root.optJSONObject("videoDetails")
+                if (status == "OK" && details != null) {
+                    val title = details.optString("title").ifBlank { "YouTube Video" }
+                    val author = details.optString("author").orEmpty()
+                    val duration = details.optString("lengthSeconds").toLongOrNull() ?: 0L
+                    val thumbs = details.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+                    val thumbUrl = if (thumbs != null && thumbs.length() > 0) {
+                        thumbs.optJSONObject(thumbs.length() - 1)?.optString("url")
+                    } else {
+                        "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                    }
+
+                    val streamingData = root.optJSONObject("streamingData")
+                    val bestHeightSize = mutableMapOf<Int, Long>()
+                    var bestAudioSize = 0L
+
+                    fun scanArray(arr: org.json.JSONArray?) {
+                        if (arr == null) return
+                        for (i in 0 until arr.length()) {
+                            val f = arr.optJSONObject(i) ?: continue
+                            val mime = f.optString("mimeType", "")
+                            val height = f.optInt("height", 0)
+                            val size = f.optString("contentLength").toLongOrNull() ?: 0L
+                            if (mime.startsWith("video/", ignoreCase = true) && height >= 144) {
+                                val bucket = normalizeHeightBucket(height)
+                                val prev = bestHeightSize[bucket] ?: 0L
+                                if (size > prev) bestHeightSize[bucket] = size
+                            } else if (mime.startsWith("audio/", ignoreCase = true)) {
+                                if (size > bestAudioSize) bestAudioSize = size
+                            }
+                        }
+                    }
+
+                    scanArray(streamingData?.optJSONArray("adaptiveFormats"))
+                    scanArray(streamingData?.optJSONArray("formats"))
+
+                    val videoOptions = if (bestHeightSize.isNotEmpty()) {
+                        bestHeightSize.keys.sortedDescending().map { h ->
+                            val rawVideoSize = bestHeightSize[h] ?: 0L
+                            val estTotal = if (rawVideoSize > 0L) rawVideoSize + bestAudioSize else 0L
+                            val badge = when {
+                                h >= 2160 -> "4K (${h}p)"
+                                h >= 1440 -> "2K (${h}p)"
+                                h >= 1080 -> "Full HD (${h}p)"
+                                h >= 720 -> "HD (${h}p)"
+                                else -> "${h}p"
+                            }
+                            FormatOption(
+                                id = "v_$h",
+                                isAudio = false,
+                                title = badge,
+                                subtitle = preferredVideoFormat.label,
+                                videoHeight = h,
+                                videoFormat = preferredVideoFormat,
+                                estimatedSizeBytes = estTotal
+                            )
+                        }
+                    } else {
+                        defaultVideoOptions(preferredVideoFormat)
+                    }
+
+                    return MediaPreview(
+                        url = originalUrl,
+                        title = title,
+                        uploader = author,
+                        durationSeconds = duration,
+                        thumbnailUrl = thumbUrl,
+                        platform = PlatformType.YOUTUBE,
+                        videoOptions = videoOptions,
+                        audioOptions = defaultAudioOptions(bestAudioSize = bestAudioSize)
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w("MedyaEngine", "YouTube InnerTube parse hatasi: ${e.message}")
+            }
+        }
+
+        // Yedek hizli yol: YouTube oEmbed (~150 ms)
+        val encoded = java.net.URLEncoder.encode(originalUrl, "UTF-8")
+        val oembed = httpGetText("https://www.youtube.com/oembed?url=$encoded&format=json") ?: return null
+        return try {
+            val obj = JSONObject(oembed)
+            val title = obj.optString("title").takeIf { it.isNotBlank() } ?: return null
+            MediaPreview(
+                url = originalUrl,
+                title = title,
+                uploader = obj.optString("author_name").orEmpty(),
+                durationSeconds = 0L,
+                thumbnailUrl = obj.optString("thumbnail_url").takeIf { it.isNotBlank() }
+                    ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                platform = PlatformType.YOUTUBE,
+                videoOptions = defaultVideoOptions(preferredVideoFormat),
+                audioOptions = defaultAudioOptions()
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * TikTok oEmbed ile ~0.3 sn icinde onizleme (kisa vm/vt linklerini cozer).
+     */
+    private fun fetchTikTokFast(
+        originalUrl: String,
+        preferredVideoFormat: VideoFormat
+    ): MediaPreview? {
+        val resolvedUrl = if (originalUrl.contains("vm.tiktok.com", true) || originalUrl.contains("vt.tiktok.com", true)) {
+            resolveFinalUrl(originalUrl) ?: originalUrl
+        } else {
+            originalUrl
+        }
+        val encoded = java.net.URLEncoder.encode(resolvedUrl, "UTF-8")
+        val json = httpGetText("https://www.tiktok.com/oembed?url=$encoded") ?: return null
+        return try {
+            val obj = JSONObject(json)
+            val title = obj.optString("title").trim()
+            val author = obj.optString("author_name").trim()
+            val thumb = obj.optString("thumbnail_url").takeIf { it.isNotBlank() }
+            if (title.isBlank() && author.isBlank()) return null
+
+            val videoOptions = listOf(
+                FormatOption("v_best", false, "Orijinal HD", preferredVideoFormat.label, null, preferredVideoFormat),
+                FormatOption("v_720", false, "HD (720p)", preferredVideoFormat.label, 720, preferredVideoFormat),
+                FormatOption("v_480", false, "480p", preferredVideoFormat.label, 480, preferredVideoFormat)
+            )
+
+            MediaPreview(
+                url = originalUrl,
+                title = title.ifBlank { "TikTok · @$author" },
+                uploader = if (author.isNotBlank()) "@$author" else "TikTok",
+                durationSeconds = 0L,
+                thumbnailUrl = thumb,
+                platform = PlatformType.TIKTOK,
+                videoOptions = videoOptions,
+                audioOptions = defaultAudioOptions()
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun httpPostJson(urlStr: String, jsonBody: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("User-Agent", mobileUserAgent)
+            }
+            conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun resolveFinalUrl(urlStr: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                instanceFollowRedirects = true
+                connectTimeout = 5_000
+                readTimeout = 5_000
+                setRequestProperty("User-Agent", mobileUserAgent)
+            }
+            conn.connect()
+            conn.url?.toString()
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun tryFetchWithYtDlp(
@@ -297,8 +512,8 @@ class DownloaderEngine(
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 12_000
-                readTimeout = 15_000
+                connectTimeout = 6_000
+                readTimeout = 8_000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", mobileUserAgent)
                 setRequestProperty("Accept", "text/html,application/json,*/*")

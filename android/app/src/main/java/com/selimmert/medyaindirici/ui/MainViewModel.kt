@@ -143,12 +143,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun handleSharedText(text: String, autoDownloadTest: Boolean = false) {
         val extracted = UrlUtils.extractUrl(text)
         if (extracted.isNotBlank()) {
-            _uiState.update {
-                it.copy(
-                    selectedTab = 0,
-                    banner = StatusBanner("Bağlantı paylaşımdan alındı.", BannerType.INFO)
-                )
-            }
+            _uiState.update { it.copy(selectedTab = 0) }
             onUrlChanged(extracted, immediateFetch = true)
             if (autoDownloadTest) {
                 viewModelScope.launch {
@@ -243,10 +238,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // ---- Otomatik Onizleme ----
+    // ---- Otomatik Onizleme (native HTTP platformlarda motoru beklemeden aninda calisir) ----
 
     private fun schedulePreviewFetch(normalizedUrl: String, delayMs: Long) {
-        if (_uiState.value.engineState !is EngineState.Ready) return
+        val platform = UrlUtils.detectPlatform(normalizedUrl)
+        val canRunNative = platform != PlatformType.OTHER
+        if (!canRunNative && _uiState.value.engineState !is EngineState.Ready) return
         previewJob?.cancel()
         previewJob = viewModelScope.launch {
             if (delayMs > 0L) delay(delayMs)
@@ -396,16 +393,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val updatedHistory = (result.historyItems + _uiState.value.history).take(100)
                     store.saveHistory(updatedHistory)
 
-                    val msg = if (result.savedCount == 1) {
-                        "İndirildi → ${result.lastFolderLabel}"
-                    } else {
-                        "${result.savedCount} dosya indirildi → ${result.lastFolderLabel}"
-                    }
+                    // Indirildi bildirimi kapali: dosya dogrudan Gecmis Indirmeler listesine duser
                     _uiState.update {
-                        it.copy(
-                            history = updatedHistory,
-                            banner = StatusBanner(msg, BannerType.SUCCESS)
-                        )
+                        it.copy(history = updatedHistory)
                     }
                 }
             } catch (_: CanceledException) {
