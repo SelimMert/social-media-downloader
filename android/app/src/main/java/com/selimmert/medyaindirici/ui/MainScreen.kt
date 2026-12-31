@@ -647,23 +647,29 @@ private fun DownloadTab(
 
 @Composable
 private fun PlatformLogoRow(detected: PlatformType?) {
+    val corePlatforms = listOf(
+        PlatformType.YOUTUBE,
+        PlatformType.INSTAGRAM,
+        PlatformType.X,
+        PlatformType.TIKTOK
+    )
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        PlatformType.entries.forEach { platform ->
+        corePlatforms.forEach { platform ->
             val isActive = detected == platform
             val color = Color(platform.colorHex)
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(40.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(11.dp))
                     .background(if (isActive) color.copy(alpha = 0.18f) else MedyaColors.Card)
                     .border(
                         width = if (isActive) 1.5.dp else 1.dp,
                         color = if (isActive) color else MedyaColors.Border,
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(11.dp)
                     ),
                 contentAlignment = Alignment.Center
             ) {
@@ -671,7 +677,7 @@ private fun PlatformLogoRow(detected: PlatformType?) {
                     painter = painterResource(id = platformLogoRes(platform)),
                     contentDescription = platform.displayName,
                     modifier = Modifier
-                        .size(22.dp)
+                        .size(23.dp)
                         .alpha(if (detected == null || isActive) 1f else 0.45f)
                 )
             }

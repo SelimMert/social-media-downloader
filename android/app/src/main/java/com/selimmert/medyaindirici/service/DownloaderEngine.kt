@@ -258,43 +258,93 @@ class DownloaderEngine(
     }
 
     /**
-     * TikTok oEmbed ile ~0.3 sn icinde onizleme (kisa vm/vt linklerini cozer).
+     * TikTok icin ozel tikwm API: filigransiz HD MP4, SD MP4 ve MP3 ses linklerini
+     * boyutlariyla birlikte ~0.3 sn icinde ceker (yt-dlp gerektirmez).
      */
     private fun fetchTikTokFast(
         originalUrl: String,
         preferredVideoFormat: VideoFormat
     ): MediaPreview? {
-        val resolvedUrl = if (originalUrl.contains("vm.tiktok.com", true) || originalUrl.contains("vt.tiktok.com", true)) {
-            resolveFinalUrl(originalUrl) ?: originalUrl
-        } else {
-            originalUrl
-        }
-        val encoded = java.net.URLEncoder.encode(resolvedUrl, "UTF-8")
-        val json = httpGetText("https://www.tiktok.com/oembed?url=$encoded") ?: return null
+        val encoded = java.net.URLEncoder.encode(originalUrl, "UTF-8")
+        val json = httpGetText("https://www.tikwm.com/api/?url=$encoded&hd=1") ?: return null
         return try {
-            val obj = JSONObject(json)
-            val title = obj.optString("title").trim()
-            val author = obj.optString("author_name").trim()
-            val thumb = obj.optString("thumbnail_url").takeIf { it.isNotBlank() }
-            if (title.isBlank() && author.isBlank()) return null
+            val root = JSONObject(json)
+            if (root.optInt("code", -1) != 0) return null
+            val data = root.optJSONObject("data") ?: return null
 
-            val videoOptions = listOf(
-                FormatOption("v_best", false, "Orijinal HD", preferredVideoFormat.label, null, preferredVideoFormat),
-                FormatOption("v_720", false, "HD (720p)", preferredVideoFormat.label, 720, preferredVideoFormat),
-                FormatOption("v_480", false, "480p", preferredVideoFormat.label, 480, preferredVideoFormat)
-            )
+            val title = data.optString("title").trim().replace(Regex("\\s+"), " ").take(95)
+            val authorObj = data.optJSONObject("author")
+            val author = authorObj?.optString("unique_id")?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                ?: authorObj?.optString("nickname").orEmpty()
+            val duration = data.optLong("duration", 0L)
+            val cover = data.optString("cover").takeIf { it.isNotBlank() }
+                ?: data.optString("origin_cover").takeIf { it.isNotBlank() }
+
+            val hdUrl = data.optString("hdplay").takeIf { it.startsWith("http", ignoreCase = true) }
+            val sdUrl = data.optString("play").takeIf { it.startsWith("http", ignoreCase = true) }
+            val musicUrl = data.optString("music").takeIf { it.startsWith("http", ignoreCase = true) }
+            val hdSize = data.optLong("hd_size", 0L)
+            val sdSize = data.optLong("size", 0L)
+
+            if (hdUrl == null && sdUrl == null) return null
+
+            val videoOptions = buildList {
+                if (hdUrl != null) {
+                    add(
+                        FormatOption(
+                            id = "tt_hd",
+                            isAudio = false,
+                            title = "HD (Filigransız)",
+                            subtitle = "MP4 · Doğrudan",
+                            videoFormat = VideoFormat.MP4,
+                            estimatedSizeBytes = hdSize,
+                            directMediaUrl = hdUrl
+                        )
+                    )
+                }
+                if (sdUrl != null && sdUrl != hdUrl) {
+                    add(
+                        FormatOption(
+                            id = "tt_sd",
+                            isAudio = false,
+                            title = "Standart (Filigransız)",
+                            subtitle = "MP4 · Doğrudan",
+                            videoFormat = VideoFormat.MP4,
+                            estimatedSizeBytes = sdSize,
+                            directMediaUrl = sdUrl
+                        )
+                    )
+                }
+            }
+
+            val audioOptions = buildList {
+                if (musicUrl != null) {
+                    add(
+                        FormatOption(
+                            id = "tt_mp3",
+                            isAudio = true,
+                            title = "MP3",
+                            subtitle = "Orijinal TikTok sesi",
+                            audioFormat = AudioFormat.MP3,
+                            directMediaUrl = musicUrl
+                        )
+                    )
+                }
+                addAll(defaultAudioOptions(directMediaUrl = hdUrl ?: sdUrl).filter { it.audioFormat != AudioFormat.MP3 || musicUrl == null })
+            }
 
             MediaPreview(
                 url = originalUrl,
-                title = title.ifBlank { "TikTok · @$author" },
-                uploader = if (author.isNotBlank()) "@$author" else "TikTok",
-                durationSeconds = 0L,
-                thumbnailUrl = thumb,
+                title = title.ifBlank { if (author.isNotBlank()) "TikTok · $author" else "TikTok Video" },
+                uploader = author.ifBlank { "TikTok" },
+                durationSeconds = duration,
+                thumbnailUrl = cover,
                 platform = PlatformType.TIKTOK,
                 videoOptions = videoOptions,
-                audioOptions = defaultAudioOptions()
+                audioOptions = audioOptions
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("MedyaEngine", "TikTok tikwm parse hatasi: ${e.message}")
             null
         }
     }
@@ -414,14 +464,20 @@ class DownloaderEngine(
     }
 
     /**
-     * Instagram'in herkese acik /embed/captioned/ sayfasindan cerez gerektirmeden
-     * video URL'si, kapak ve baslik bilgisini ceker.
+     * Instagram icin ozel cerezsiz cekici:
+     * 1) Instagram /api/graphql (csrftoken + doc_id)
+     * 2) Herkese acik /embed/captioned/ HTML
      */
     private fun fetchInstagramEmbedFallback(
         originalUrl: String,
         preferredVideoFormat: VideoFormat
     ): MediaPreview? {
         val shortcode = igShortcodeRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
+
+        // 1) Instagram /api/graphql ile dogrudan HD video URL'si dene
+        fetchInstagramGraphQl(originalUrl, shortcode)?.let { return it }
+
+        // 2) Herkese acik embed HTML yedeği
         val embedUrl = "https://www.instagram.com/p/$shortcode/embed/captioned/"
         val html = httpGetText(embedUrl) ?: return null
 
@@ -449,7 +505,7 @@ class DownloaderEngine(
             FormatOption(
                 id = "ig_direct_hd",
                 isAudio = false,
-                title = "Orijinal Kalite (MP4)",
+                title = "Orijinal HD (MP4)",
                 subtitle = "Doğrudan video",
                 videoFormat = VideoFormat.MP4,
                 directMediaUrl = videoUrl
@@ -469,14 +525,169 @@ class DownloaderEngine(
         )
     }
 
+    private fun fetchInstagramGraphQl(originalUrl: String, shortcode: String): MediaPreview? {
+        var initConn: HttpURLConnection? = null
+        var postConn: HttpURLConnection? = null
+        return try {
+            // Once anasayfadan csrftoken al
+            initConn = (URL("https://www.instagram.com/").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000
+                readTimeout = 6_000
+                setRequestProperty("User-Agent", mobileUserAgent)
+            }
+            val cookies = initConn.headerFields["Set-Cookie"].orEmpty()
+            val csrf = cookies.firstNotNullOfOrNull { c ->
+                Regex("""csrftoken=([^;]+)""").find(c)?.groupValues?.getOrNull(1)
+            } ?: return null
+            val cookieHeader = cookies.mapNotNull { it.substringBefore(';').takeIf { p -> p.contains('=') } }.joinToString("; ")
+
+            val body = "lsd=AVqbxe3J_YA&variables=%7B%22shortcode%22%3A%22$shortcode%22%7D&doc_id=8845758582119845"
+            postConn = (URL("https://www.instagram.com/api/graphql").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                setRequestProperty("User-Agent", mobileUserAgent)
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                setRequestProperty("X-IG-App-ID", "936619743392459")
+                setRequestProperty("X-FB-LSD", "AVqbxe3J_YA")
+                setRequestProperty("X-CSRFToken", csrf)
+                setRequestProperty("Cookie", cookieHeader)
+                setRequestProperty("Referer", "https://www.instagram.com/p/$shortcode/")
+                setRequestProperty("Sec-Fetch-Site", "same-origin")
+            }
+            postConn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (postConn.responseCode !in 200..299) return null
+
+            val text = postConn.inputStream.bufferedReader().use { it.readText() }
+            val root = JSONObject(text)
+            val media = root.optJSONObject("data")?.optJSONObject("xdt_shortcode_media") ?: return null
+            val videoUrl = media.optString("video_url").takeIf { it.startsWith("http", ignoreCase = true) } ?: return null
+            val thumbUrl = media.optString("display_url").takeIf { it.startsWith("http", ignoreCase = true) }
+            val username = media.optJSONObject("owner")?.optString("username").orEmpty()
+            val duration = media.optDouble("video_duration", 0.0).toLong()
+            val captionEdges = media.optJSONObject("edge_media_to_caption")?.optJSONArray("edges")
+            val caption = captionEdges?.optJSONObject(0)?.optJSONObject("node")?.optString("text")
+                ?.replace(Regex("\\s+"), " ")?.trim()?.take(90)?.takeIf { it.isNotBlank() }
+
+            val dims = media.optJSONObject("dimensions")
+            val resLabel = if (dims != null) {
+                val res = parseTrueResolution("", dims.optInt("width", 0), dims.optInt("height", 0))
+                if (res >= 360) "Orijinal (${res}p)" else "Orijinal HD"
+            } else {
+                "Orijinal HD"
+            }
+
+            MediaPreview(
+                url = originalUrl,
+                title = caption ?: if (username.isNotBlank()) "Instagram · @$username" else "Instagram Video ($shortcode)",
+                uploader = if (username.isNotBlank()) "@$username" else "Instagram",
+                durationSeconds = duration,
+                thumbnailUrl = thumbUrl,
+                platform = PlatformType.INSTAGRAM,
+                videoOptions = listOf(
+                    FormatOption(
+                        id = "ig_gql_hd",
+                        isAudio = false,
+                        title = resLabel,
+                        subtitle = "MP4 · Doğrudan",
+                        videoFormat = VideoFormat.MP4,
+                        directMediaUrl = videoUrl
+                    )
+                ),
+                audioOptions = defaultAudioOptions(directMediaUrl = videoUrl)
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            initConn?.disconnect()
+            postConn?.disconnect()
+        }
+    }
+
     /**
-     * X (Twitter) herkese acik gonderiler icin cerezsiz JSON fallback.
+     * X (Twitter) icin ozel cerezsiz cekici:
+     * 1) api.fxtwitter.com (birden fazla MP4 kalitesi + sure + kapak)
+     * 2) api.vxtwitter.com (yedek)
      */
     private fun fetchXFallback(
         originalUrl: String,
         preferredVideoFormat: VideoFormat
     ): MediaPreview? {
         val statusId = xStatusRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
+
+        // 1) fxtwitter: tum gercek MP4 kalitelerini listeler
+        val fxJson = httpGetText("https://api.fxtwitter.com/status/$statusId")
+        if (fxJson != null) {
+            try {
+                val tweet = JSONObject(fxJson).optJSONObject("tweet")
+                val videos = tweet?.optJSONObject("media")?.optJSONArray("videos")
+                val firstVid = if (videos != null && videos.length() > 0) videos.optJSONObject(0) else null
+                if (tweet != null && firstVid != null) {
+                    val author = tweet.optJSONObject("author")?.optString("screen_name")
+                        ?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                        ?: tweet.optJSONObject("author")?.optString("name").orEmpty()
+                    val text = tweet.optString("text").trim().replace(Regex("\\s+"), " ").take(90)
+                    val title = text.ifBlank { "X Video ($statusId)" }
+                    val thumbUrl = firstVid.optString("thumbnail_url").takeIf { it.isNotBlank() }
+                    val durationSec = firstVid.optDouble("duration", 0.0).toLong()
+
+                    val formats = firstVid.optJSONArray("formats")
+                    val mp4Variants = mutableListOf<Pair<Int, String>>()
+                    if (formats != null) {
+                        for (i in 0 until formats.length()) {
+                            val f = formats.optJSONObject(i) ?: continue
+                            val container = f.optString("container", "")
+                            val u = f.optString("url", "")
+                            if (container.equals("mp4", ignoreCase = true) && u.startsWith("http", ignoreCase = true)) {
+                                mp4Variants += (f.optInt("bitrate", 0) to u)
+                            }
+                        }
+                    }
+
+                    val sorted = mp4Variants.sortedByDescending { it.first }.distinctBy { it.second }
+                    val videoOptions = if (sorted.isNotEmpty()) {
+                        val labels = listOf("En Yüksek (HD)", "Yüksek", "Orta", "Düşük")
+                        sorted.take(4).mapIndexed { idx, (bitrate, vUrl) ->
+                            val estBytes = if (bitrate > 0 && durationSec > 0L) (bitrate.toLong() * durationSec) / 8L else 0L
+                            val kbps = if (bitrate > 0) " · ${bitrate / 1000} kbps" else ""
+                            FormatOption(
+                                id = "x_mp4_$idx",
+                                isAudio = false,
+                                title = labels.getOrElse(idx) { "MP4 #${idx + 1}" },
+                                subtitle = "MP4$kbps",
+                                videoFormat = VideoFormat.MP4,
+                                estimatedSizeBytes = estBytes,
+                                directMediaUrl = vUrl
+                            )
+                        }
+                    } else {
+                        val fallbackUrl = firstVid.optString("url").takeIf { it.startsWith("http", ignoreCase = true) }
+                        if (fallbackUrl != null) {
+                            listOf(
+                                FormatOption("x_mp4_0", false, "Orijinal HD", "MP4 · Doğrudan", videoFormat = VideoFormat.MP4, directMediaUrl = fallbackUrl)
+                            )
+                        } else emptyList()
+                    }
+
+                    if (videoOptions.isNotEmpty()) {
+                        return MediaPreview(
+                            url = originalUrl,
+                            title = title,
+                            uploader = author,
+                            durationSeconds = durationSec,
+                            thumbnailUrl = thumbUrl,
+                            platform = PlatformType.X,
+                            videoOptions = videoOptions,
+                            audioOptions = defaultAudioOptions(directMediaUrl = videoOptions.first().directMediaUrl)
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 2) vxtwitter yedek
         val jsonStr = httpGetText("https://api.vxtwitter.com/Twitter/status/$statusId") ?: return null
         return try {
             val root = JSONObject(jsonStr)
@@ -507,8 +718,8 @@ class DownloaderEngine(
                 FormatOption(
                     id = "x_direct_hd",
                     isAudio = false,
-                    title = "Orijinal Kalite (MP4)",
-                    subtitle = preferredVideoFormat.label,
+                    title = "Orijinal HD",
+                    subtitle = "MP4 · Doğrudan",
                     videoFormat = VideoFormat.MP4,
                     directMediaUrl = bestVideoUrl
                 )
@@ -700,11 +911,14 @@ class DownloaderEngine(
         }
 
         try {
-            // Dogrudan MP4 URL'si hazirsa (Instagram/X cerezsiz fallback) direkt indir
+            // Dogrudan MP4 veya TikTok MP3 URL'si hazirsa (IG / X / TikTok ozel indiricisi) yt-dlp acmadan direkt indir!
             val directUrl = selectedOption?.directMediaUrl
-            if (!directUrl.isNullOrBlank() && effectiveMode == DownloadMode.VIDEO) {
-                val safeTitle = sanitizeFileName(knownTitle?.ifBlank { null } ?: "${platform.folderName}_video")
-                val outFile = File(workDir, "$safeTitle.mp4")
+            val isDirectMp3Audio = !directUrl.isNullOrBlank() && effectiveMode == DownloadMode.AUDIO &&
+                selectedOption.id == "tt_mp3"
+            if (!directUrl.isNullOrBlank() && (effectiveMode == DownloadMode.VIDEO || isDirectMp3Audio)) {
+                val safeTitle = sanitizeFileName(knownTitle?.ifBlank { null } ?: "${platform.folderName}_medya")
+                val fileExt = if (isDirectMp3Audio) "mp3" else "mp4"
+                val outFile = File(workDir, "$safeTitle.$fileExt")
                 downloadDirectHttp(directUrl, outFile, onProgress)
                 return finalizeProducedFiles(
                     files = listOf(outFile),
