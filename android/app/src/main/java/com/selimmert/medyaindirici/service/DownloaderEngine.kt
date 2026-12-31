@@ -465,8 +465,9 @@ class DownloaderEngine(
 
     /**
      * Instagram icin ozel cerezsiz cekici:
-     * 1) Instagram /api/graphql (csrftoken + doc_id)
-     * 2) Herkese acik /embed/captioned/ HTML
+     * 1) eeinstagram.com (IP rate-limit'e takilmaz, ~1 sn'de HD MP4 + aciklama)
+     * 2) Instagram /api/graphql (csrftoken + doc_id)
+     * 3) Herkese acik /embed/captioned/ HTML
      */
     private fun fetchInstagramEmbedFallback(
         originalUrl: String,
@@ -474,7 +475,10 @@ class DownloaderEngine(
     ): MediaPreview? {
         val shortcode = igShortcodeRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
 
-        // 1) Instagram /api/graphql ile dogrudan HD video URL'si dene
+        // 1) eeinstagram.com (cerezsiz, hizli, dogrudan sesli HD MP4)
+        fetchInstagramEe(originalUrl, shortcode)?.let { return it }
+
+        // 2) Instagram /api/graphql ile dogrudan HD video URL'si dene
         fetchInstagramGraphQl(originalUrl, shortcode)?.let { return it }
 
         // 2) Herkese acik embed HTML yedeği
@@ -523,6 +527,77 @@ class DownloaderEngine(
             videoOptions = videoOptions,
             audioOptions = audioOptions
         )
+    }
+
+    private fun fetchInstagramEe(originalUrl: String, shortcode: String): MediaPreview? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val botUa = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+            conn = (URL("https://eeinstagram.com/reel/$shortcode/").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6_000
+                readTimeout = 8_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", botUa)
+            }
+            if (conn.responseCode !in 200..299) return null
+            val html = conn.inputStream.bufferedReader().use { it.readText() }
+
+            val rawVid = Regex("""property="og:video(?::secure_url)?"\s+content="([^"]+)"""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)
+                ?.replace("&amp;", "&")
+                ?: return null
+            val videoUrl = if (rawVid.startsWith("http", ignoreCase = true)) {
+                rawVid
+            } else {
+                "https://eeinstagram.com$rawVid"
+            }
+
+            val rawThumb = Regex("""property="og:image"\s+content="([^"]+)"""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)
+                ?.replace("&amp;", "&")
+            val thumbUrl = when {
+                rawThumb.isNullOrBlank() -> null
+                rawThumb.startsWith("http", ignoreCase = true) -> rawThumb
+                else -> "https://eeinstagram.com$rawThumb"
+            }
+
+            val desc = Regex("""property="og:description"\s+content="([^"]+)"""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .find(html)?.groupValues?.getOrNull(1)
+                ?.replace("&amp;", "&")
+                ?.replace("&quot;", "\"")
+                ?.replace("&#39;", "'")
+                ?.replace(Regex("\\s+"), " ")
+                ?.trim()
+                ?.take(90)
+                ?.takeIf { it.isNotBlank() }
+
+            val title = desc ?: "Instagram Video ($shortcode)"
+
+            MediaPreview(
+                url = originalUrl,
+                title = title,
+                uploader = "Instagram",
+                durationSeconds = 0L,
+                thumbnailUrl = thumbUrl,
+                platform = PlatformType.INSTAGRAM,
+                videoOptions = listOf(
+                    FormatOption(
+                        id = "ig_ee_hd",
+                        isAudio = false,
+                        title = "Orijinal HD",
+                        subtitle = "MP4 · Doğrudan",
+                        videoFormat = VideoFormat.MP4,
+                        directMediaUrl = videoUrl
+                    )
+                ),
+                audioOptions = defaultAudioOptions(directMediaUrl = videoUrl)
+            )
+        } catch (e: Exception) {
+            Log.w("MedyaEngine", "eeinstagram hatasi: ${e.message}")
+            null
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun fetchInstagramGraphQl(originalUrl: String, shortcode: String): MediaPreview? {
