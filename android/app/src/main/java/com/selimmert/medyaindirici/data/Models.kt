@@ -73,7 +73,13 @@ data class FormatOption(
     val videoFormat: VideoFormat? = null,
     val audioFormat: AudioFormat? = null,
     val estimatedSizeBytes: Long = 0L,
-    val directMediaUrl: String? = null
+    val directMediaUrl: String? = null,
+    val directAudioUrl: String? = null,
+    val directVideoLength: Long = 0L,
+    val directAudioLength: Long = 0L,
+    val directUserAgent: String? = null,
+    val directVideoContainer: String? = null,
+    val directAudioContainer: String? = null
 )
 
 data class MediaPreview(

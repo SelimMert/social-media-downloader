@@ -81,8 +81,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private var previewJob: Job? = null
     private var lastAutoFetchedUrl: String? = null
+    private var openOptionsWhenReady: Boolean = false
 
     init {
+        engine.prewarmPlatformConnections()
         viewModelScope.launch {
             app.engineState.collect { engineState ->
                 _uiState.update { it.copy(engineState = engineState) }
@@ -115,6 +117,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val prevLen = _uiState.value.urlInput.length
         val urlChanged = normalized != UrlUtils.extractUrl(_uiState.value.urlInput)
 
+        if (urlChanged) {
+            openOptionsWhenReady = false
+        }
+
         _uiState.update { state ->
             state.copy(
                 urlInput = cleaned,
@@ -130,6 +136,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!isValid) {
             previewJob?.cancel()
             lastAutoFetchedUrl = null
+            openOptionsWhenReady = false
             _uiState.update { it.copy(isFetchingPreview = false) }
             return
         }
@@ -258,12 +265,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (UrlUtils.extractUrl(state.urlInput) != normalizedUrl) {
                         state
                     } else {
+                        val shouldOpen = openOptionsWhenReady || state.showDownloadOptions
+                        if (shouldOpen) openOptionsWhenReady = false
                         state.copy(
                             isFetchingPreview = false,
                             preview = preview,
                             detectedPlatform = preview.platform,
-                            videoOptions = if (state.showDownloadOptions) preview.videoOptions else state.videoOptions,
-                            audioOptions = if (state.showDownloadOptions) preview.audioOptions else state.audioOptions
+                            showDownloadOptions = shouldOpen,
+                            videoOptions = if (shouldOpen) preview.videoOptions.ifEmpty { engine.defaultVideoOptions(state.settings.videoFormat) } else state.videoOptions,
+                            audioOptions = if (shouldOpen) preview.audioOptions.ifEmpty { engine.defaultAudioOptions() } else state.audioOptions
                         )
                     }
                 }
@@ -274,6 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (UrlUtils.extractUrl(state.urlInput) != normalizedUrl) {
                         state
                     } else {
+                        openOptionsWhenReady = false
                         state.copy(
                             isFetchingPreview = false,
                             banner = StatusBanner(e.message ?: "Bilgi alınamadı.", BannerType.ERROR)
@@ -300,6 +311,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val preview = state.preview?.takeIf { it.url == normalized }
 
         if (preview != null) {
+            openOptionsWhenReady = false
             _uiState.update {
                 it.copy(
                     showDownloadOptions = true,
@@ -309,15 +321,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         } else {
+            // Onizleme ve gercek kaliteler yuklenmeden secenek listesini gosterme; yuklenince otomatik ac
+            openOptionsWhenReady = true
             _uiState.update {
                 it.copy(
-                    showDownloadOptions = true,
-                    videoOptions = engine.defaultVideoOptions(state.settings.videoFormat),
-                    audioOptions = engine.defaultAudioOptions(),
+                    showDownloadOptions = false,
                     banner = null
                 )
             }
-            if (!state.isFetchingPreview) {
+            if (!state.isFetchingPreview || lastAutoFetchedUrl != normalized) {
                 schedulePreviewFetch(normalized, delayMs = 0L)
             }
         }

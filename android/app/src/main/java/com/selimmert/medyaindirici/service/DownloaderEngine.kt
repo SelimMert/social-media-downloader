@@ -2,6 +2,9 @@ package com.selimmert.medyaindirici.service
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -27,9 +30,21 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.GZIPInputStream
 
 class DownloaderEngine(
     private val context: Context,
@@ -52,10 +67,88 @@ class DownloaderEngine(
         RegexOption.IGNORE_CASE
     )
 
+    private val appUserAgent = "MedyaIndirici/2.0"
     private val mobileUserAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private val discordBotUserAgent =
+        "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+    private val ytIosUserAgent =
+        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    private val ytAndroidVrUserAgent =
+        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
-    private val previewCache = java.util.concurrent.ConcurrentHashMap<String, MediaPreview>()
+    private val previewCache = ConcurrentHashMap<String, MediaPreview>()
+    private val knownContentLengths = ConcurrentHashMap<String, Long>()
+    private val resolvedRedirectUrls = ConcurrentHashMap<String, String>()
+    private val prewarmTasks = ConcurrentHashMap<String, Future<*>>()
+    private val cancelledProcesses = ConcurrentHashMap.newKeySet<String>()
+    private val ioExecutor = Executors.newCachedThreadPool()
+
+    fun prewarmPlatformConnections() {
+        val hosts = listOf(
+            "https://www.youtube.com/generate_204",
+            "https://api.vxtwitter.com/",
+            "https://api.fxtwitter.com/",
+            "https://tnktok.com/"
+        )
+        for (h in hosts) {
+            ioExecutor.execute {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(h).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "HEAD"
+                        connectTimeout = 4_000
+                        readTimeout = 4_000
+                        setRequestProperty("User-Agent", appUserAgent)
+                    }
+                    conn.responseCode
+                } catch (_: Exception) {
+                } finally {
+                    conn?.disconnect()
+                }
+            }
+        }
+    }
+
+    private fun prewarmCdnUrlAsync(url: String?, userAgent: String?, cacheLength: Boolean) {
+        if (url.isNullOrBlank()) return
+        if (prewarmTasks.containsKey(url)) return
+        if (prewarmTasks.size > 256) prewarmTasks.clear()
+
+        val future = ioExecutor.submit {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5_000
+                    readTimeout = 5_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", userAgent ?: mobileUserAgent)
+                    setRequestProperty("Range", "bytes=0-0")
+                }
+                val code = conn.responseCode
+                val finalUrl = conn.url?.toString()
+                if (!finalUrl.isNullOrBlank() && finalUrl != url) {
+                    resolvedRedirectUrls[url] = finalUrl
+                }
+                if (cacheLength && code == 206) {
+                    val total = parseContentRangeTotal(conn.getHeaderField("Content-Range"))
+                    if (total > 0L) {
+                        knownContentLengths[url] = total
+                        if (!finalUrl.isNullOrBlank()) knownContentLengths[finalUrl] = total
+                    }
+                }
+                try {
+                    conn.inputStream.use { it.read(ByteArray(16)) }
+                } catch (_: Exception) {
+                }
+            } catch (_: Exception) {
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        prewarmTasks.putIfAbsent(url, future)
+    }
 
     fun fetchPreview(rawUrl: String, settings: AppSettings): MediaPreview {
         val url = UrlUtils.extractUrl(rawUrl)
@@ -121,22 +214,49 @@ class DownloaderEngine(
         throw RuntimeException(buildFallbackFailureMessage(platform))
     }
 
+    private data class YtStreamCandidate(
+        val url: String?,
+        val contentLength: Long,
+        val bitrate: Long,
+        val container: String,
+        val isProgressive: Boolean,
+        val isAvc: Boolean
+    )
+
+    private fun isBetterVideoCandidate(cand: YtStreamCandidate, existing: YtStreamCandidate, preferAvc: Boolean): Boolean {
+        val candHasUrl = !cand.url.isNullOrBlank()
+        val exHasUrl = !existing.url.isNullOrBlank()
+        if (candHasUrl != exHasUrl) return candHasUrl
+        if (cand.isProgressive != existing.isProgressive) return !cand.isProgressive
+        if (preferAvc && cand.isAvc != existing.isAvc) return cand.isAvc
+        if (cand.bitrate != existing.bitrate) return cand.bitrate > existing.bitrate
+        return cand.contentLength > existing.contentLength
+    }
+
+    private fun isBetterAudioCandidate(cand: YtStreamCandidate, existing: YtStreamCandidate): Boolean {
+        val candHasUrl = !cand.url.isNullOrBlank()
+        val exHasUrl = !existing.url.isNullOrBlank()
+        if (candHasUrl != exHasUrl) return candHasUrl
+        if (cand.bitrate != existing.bitrate) return cand.bitrate > existing.bitrate
+        return cand.contentLength > existing.contentLength
+    }
+
     /**
      * YouTube InnerTube IOS (ve yedek ANDROID_VR) API ile Python baslatmadan ~0.3 sn icinde
-     * baslik, kanal, sure, kapak ve videonun GERCEK kalitelerini + dosya boyutlarini ceker.
+     * baslik, kanal, sure, kapak ve videonun GERCEK kalitelerini + dogrudan CDN URL'lerini ceker.
      */
     private fun fetchYouTubeFast(
         originalUrl: String,
         preferredVideoFormat: VideoFormat
     ): MediaPreview? {
         val videoId = ytIdRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
-        val payloads = listOf(
-            """{"videoId":"$videoId","context":{"client":{"clientName":"IOS","clientVersion":"20.10.4","deviceMake":"Apple","deviceModel":"iPhone16,2","hl":"tr","gl":"TR"}}}""",
-            """{"videoId":"$videoId","context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","androidSdkVersion":34,"hl":"tr","gl":"TR"}}}"""
+        val clients = listOf(
+            """{"videoId":"$videoId","context":{"client":{"clientName":"IOS","clientVersion":"20.10.4","deviceMake":"Apple","deviceModel":"iPhone16,2","hl":"tr","gl":"TR"}},"contentCheckOk":true,"racyCheckOk":true}""" to ytIosUserAgent,
+            """{"videoId":"$videoId","context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","androidSdkVersion":34,"hl":"tr","gl":"TR"}},"contentCheckOk":true,"racyCheckOk":true}""" to ytAndroidVrUserAgent
         )
 
-        for (payload in payloads) {
-            val jsonText = httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload)
+        for ((payload, clientUa) in clients) {
+            val jsonText = httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload, clientUa)
                 ?: continue
             try {
                 val root = JSONObject(jsonText)
@@ -145,17 +265,21 @@ class DownloaderEngine(
                 val streamingData = root.optJSONObject("streamingData")
                 if (status != "OK" || details == null || streamingData == null) continue
 
-                val bestHeightSize = mutableMapOf<Int, Long>()
-                val bestHeightMp4Size = mutableMapOf<Int, Long>()
-                var bestAudioSize = 0L
-                var bestM4aAudioSize = 0L
+                val bestMp4ByHeight = mutableMapOf<Int, YtStreamCandidate>()
+                val bestAnyByHeight = mutableMapOf<Int, YtStreamCandidate>()
+                val bestProgByHeight = mutableMapOf<Int, YtStreamCandidate>()
+                var bestM4a: YtStreamCandidate? = null
+                var bestAnyAudio: YtStreamCandidate? = null
 
-                fun scanArray(arr: org.json.JSONArray?) {
+                fun scanArray(arr: org.json.JSONArray?, isProg: Boolean) {
                     if (arr == null) return
                     for (i in 0 until arr.length()) {
                         val f = arr.optJSONObject(i) ?: continue
                         val mime = f.optString("mimeType", "")
                         val size = f.optString("contentLength").toLongOrNull() ?: 0L
+                        val bitrate = f.optLong("bitrate", 0L)
+                        val directUrl = f.optString("url").takeIf { it.startsWith("http", ignoreCase = true) }
+
                         if (mime.startsWith("video/", ignoreCase = true)) {
                             val res = parseTrueResolution(
                                 qualityLabel = f.optString("qualityLabel", ""),
@@ -163,27 +287,57 @@ class DownloaderEngine(
                                 height = f.optInt("height", 0)
                             )
                             if (res >= 144) {
-                                val prev = bestHeightSize[res] ?: 0L
-                                if (size > prev || res !in bestHeightSize) bestHeightSize[res] = size
-                                if (mime.startsWith("video/mp4", ignoreCase = true)) {
-                                    val prevMp4 = bestHeightMp4Size[res] ?: 0L
-                                    if (size > prevMp4 || res !in bestHeightMp4Size) bestHeightMp4Size[res] = size
+                                val isMp4 = mime.startsWith("video/mp4", ignoreCase = true)
+                                val isAvc = mime.contains("avc1", ignoreCase = true)
+                                val cand = YtStreamCandidate(
+                                    url = directUrl,
+                                    contentLength = size,
+                                    bitrate = bitrate,
+                                    container = if (isMp4) "mp4" else "webm",
+                                    isProgressive = isProg,
+                                    isAvc = isAvc
+                                )
+                                if (isProg && directUrl != null) {
+                                    val prevP = bestProgByHeight[res]
+                                    if (prevP == null || cand.bitrate > prevP.bitrate) {
+                                        bestProgByHeight[res] = cand
+                                    }
+                                }
+                                val prevAny = bestAnyByHeight[res]
+                                if (prevAny == null || isBetterVideoCandidate(cand, prevAny, preferAvc = false)) {
+                                    bestAnyByHeight[res] = cand
+                                }
+                                if (isMp4) {
+                                    val prevMp4 = bestMp4ByHeight[res]
+                                    if (prevMp4 == null || isBetterVideoCandidate(cand, prevMp4, preferAvc = true)) {
+                                        bestMp4ByHeight[res] = cand
+                                    }
                                 }
                             }
-                        } else if (mime.startsWith("audio/", ignoreCase = true)) {
-                            if (mime.startsWith("audio/mp4", ignoreCase = true)) {
-                                if (size > bestM4aAudioSize) bestM4aAudioSize = size
+                        } else if (mime.startsWith("audio/", ignoreCase = true) && !isProg) {
+                            val isM4a = mime.startsWith("audio/mp4", ignoreCase = true)
+                            val cand = YtStreamCandidate(
+                                url = directUrl,
+                                contentLength = size,
+                                bitrate = bitrate,
+                                container = if (isM4a) "m4a" else "webm",
+                                isProgressive = false,
+                                isAvc = false
+                            )
+                            if (isM4a && (bestM4a == null || isBetterAudioCandidate(cand, bestM4a!!))) {
+                                bestM4a = cand
                             }
-                            if (size > bestAudioSize) bestAudioSize = size
+                            if (bestAnyAudio == null || isBetterAudioCandidate(cand, bestAnyAudio!!)) {
+                                bestAnyAudio = cand
+                            }
                         }
                     }
                 }
 
-                scanArray(streamingData.optJSONArray("adaptiveFormats"))
-                scanArray(streamingData.optJSONArray("formats"))
+                scanArray(streamingData.optJSONArray("adaptiveFormats"), false)
+                scanArray(streamingData.optJSONArray("formats"), true)
 
-                // Gercek format bulunamadiysa sonraki client'i dene (sahte 1080p uretme!)
-                if (bestHeightSize.isEmpty()) continue
+                if (bestAnyByHeight.isEmpty()) continue
 
                 val title = details.optString("title").ifBlank { "YouTube Video" }
                 val author = details.optString("author").orEmpty()
@@ -195,20 +349,35 @@ class DownloaderEngine(
                     "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
                 }
 
-                val audioForEst = if (bestM4aAudioSize > 0L) bestM4aAudioSize else bestAudioSize
-                val videoOptions = bestHeightSize.keys.sortedDescending().map { h ->
-                    val rawVideoSize = if (preferredVideoFormat == VideoFormat.MP4 && (bestHeightMp4Size[h] ?: 0L) > 0L) {
-                        bestHeightMp4Size[h] ?: 0L
+                val chosenAudio = bestM4a?.takeIf { !it.url.isNullOrBlank() } ?: bestAnyAudio
+                val audioEst = chosenAudio?.contentLength ?: 0L
+                val audioDirectUrl = chosenAudio?.url
+                val audioContainer = chosenAudio?.container ?: "m4a"
+
+                var prewarmTarget: String? = null
+                val videoOptions = bestAnyByHeight.keys.sortedDescending().map { h ->
+                    val mp4Cand = bestMp4ByHeight[h]
+                    var chosen = if (preferredVideoFormat == VideoFormat.MP4 && !mp4Cand?.url.isNullOrBlank()) {
+                        mp4Cand
                     } else {
-                        bestHeightSize[h] ?: 0L
+                        bestAnyByHeight[h]
                     }
-                    val estTotal = if (rawVideoSize > 0L) rawVideoSize + audioForEst else 0L
+                    if (chosen?.url.isNullOrBlank()) {
+                        bestProgByHeight[h]?.let { chosen = it }
+                    }
+
+                    val isProg = chosen?.isProgressive == true
+                    val rawSize = chosen?.contentLength ?: 0L
+                    val estTotal = if (rawSize > 0L) (if (isProg) rawSize else rawSize + audioEst) else 0L
                     val badge = when {
                         h >= 2160 -> "4K (${h}p)"
                         h >= 1440 -> "2K (${h}p)"
                         h >= 1080 -> "Full HD (${h}p)"
                         h >= 720 -> "HD (${h}p)"
                         else -> "${h}p"
+                    }
+                    if (prewarmTarget == null && !chosen?.url.isNullOrBlank()) {
+                        prewarmTarget = chosen?.url
                     }
                     FormatOption(
                         id = "v_$h",
@@ -217,9 +386,18 @@ class DownloaderEngine(
                         subtitle = preferredVideoFormat.label,
                         videoHeight = h,
                         videoFormat = preferredVideoFormat,
-                        estimatedSizeBytes = estTotal
+                        estimatedSizeBytes = estTotal,
+                        directMediaUrl = chosen?.url,
+                        directVideoLength = rawSize,
+                        directAudioUrl = if (isProg) null else audioDirectUrl,
+                        directAudioLength = if (isProg) 0L else audioEst,
+                        directUserAgent = clientUa,
+                        directVideoContainer = chosen?.container ?: "mp4",
+                        directAudioContainer = audioContainer
                     )
                 }
+
+                prewarmCdnUrlAsync(prewarmTarget, clientUa, cacheLength = false)
 
                 return MediaPreview(
                     url = originalUrl,
@@ -229,7 +407,13 @@ class DownloaderEngine(
                     thumbnailUrl = thumbUrl,
                     platform = PlatformType.YOUTUBE,
                     videoOptions = videoOptions,
-                    audioOptions = defaultAudioOptions(bestAudioSize = audioForEst)
+                    audioOptions = defaultAudioOptions(
+                        bestAudioSize = audioEst,
+                        directAudioUrl = audioDirectUrl,
+                        directAudioLength = audioEst,
+                        directUserAgent = clientUa,
+                        directAudioContainer = audioContainer
+                    )
                 )
             } catch (e: Exception) {
                 Log.w("MedyaEngine", "YouTube InnerTube parse hatasi: ${e.message}")
@@ -258,15 +442,103 @@ class DownloaderEngine(
     }
 
     /**
-     * TikTok icin ozel tikwm API: filigransiz HD MP4, SD MP4 ve MP3 ses linklerini
-     * boyutlariyla birlikte ~0.3 sn icinde ceker (yt-dlp gerektirmez).
+     * TikTok ultra-hizli onizleme:
+     * 1) tnktok.com (fxTikTok) ~200-350ms tek istek + dogrudan kapak resmi (/generate/cover/<id>)
+     * 2) tikwm.com API yedek
      */
     private fun fetchTikTokFast(
         originalUrl: String,
         preferredVideoFormat: VideoFormat
     ): MediaPreview? {
+        fetchTikTokViaTnktok(originalUrl)?.let { return it }
+        return fetchTikTokViaTikWm(originalUrl)
+    }
+
+    private fun fetchTikTokViaTnktok(originalUrl: String): MediaPreview? {
+        return try {
+            val uri = URI(originalUrl)
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            val tnkHost = when {
+                host.startsWith("vm.") -> "vm.tnktok.com"
+                host.startsWith("vt.") -> "vt.tnktok.com"
+                else -> "tnktok.com"
+            }
+            val pathAndQuery = (uri.rawPath ?: "") + (uri.rawQuery?.let { "?$it" } ?: "")
+            val tnkUrl = "https://$tnkHost$pathAndQuery"
+
+            val html = httpGetText(tnkUrl, discordBotUserAgent) ?: return null
+            val rawVid = Regex("""property="og:video"\s+content="([^"]+)"""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)
+                ?.replace("&amp;", "&")
+                ?: return null
+            val videoUrl = if (rawVid.startsWith("http", ignoreCase = true)) {
+                rawVid
+            } else {
+                "https://$tnkHost$rawVid"
+            }
+
+            val ogTitle = extractMetaContent(html, "og:title")
+            val ogDesc = extractMetaContent(html, "og:description")
+            val creator = extractMetaContent(html, "twitter:creator")
+            val ogImage = extractMetaContent(html, "og:image")
+
+            val thumbUrl = ogImage.takeIf { it.isNotBlank() } ?: run {
+                val id = Regex("""/generate/video/(\d+)""", RegexOption.IGNORE_CASE)
+                    .find(videoUrl)?.groupValues?.getOrNull(1)
+                if (id != null) "https://tnktok.com/generate/cover/$id" else null
+            }
+
+            val author = creator.ifBlank { ogTitle.ifBlank { "TikTok" } }
+            val title = ogDesc.replace(Regex("\\s+"), " ").trim().take(95)
+                .ifBlank { if (author.isNotBlank()) "TikTok · $author" else "TikTok Video" }
+
+            prewarmCdnUrlAsync(videoUrl, discordBotUserAgent, cacheLength = true)
+
+            MediaPreview(
+                url = originalUrl,
+                title = title,
+                uploader = author,
+                durationSeconds = 0L,
+                thumbnailUrl = thumbUrl,
+                platform = PlatformType.TIKTOK,
+                videoOptions = listOf(
+                    FormatOption(
+                        id = "tt_tnk_hd",
+                        isAudio = false,
+                        title = "HD (Filigransız)",
+                        subtitle = "MP4 · Doğrudan",
+                        videoFormat = VideoFormat.MP4,
+                        directMediaUrl = videoUrl,
+                        directUserAgent = discordBotUserAgent
+                    )
+                ),
+                audioOptions = defaultAudioOptions(
+                    directMediaUrl = videoUrl,
+                    directUserAgent = discordBotUserAgent
+                )
+            )
+        } catch (e: Exception) {
+            Log.w("MedyaEngine", "TikTok tnktok hatasi: ${e.message}")
+            null
+        }
+    }
+
+    private fun extractMetaContent(html: String, propertyName: String): String {
+        val pattern = Regex(
+            """property="${Regex.escape(propertyName)}"\s+content="([^"]*)"""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        return pattern.find(html)?.groupValues?.getOrNull(1)
+            ?.replace("&amp;", "&")
+            ?.replace("&quot;", "\"")
+            ?.replace("&#39;", "'")
+            ?.replace("&#x27;", "'")
+            .orEmpty()
+    }
+
+    private fun fetchTikTokViaTikWm(originalUrl: String): MediaPreview? {
         val encoded = java.net.URLEncoder.encode(originalUrl, "UTF-8")
-        val json = httpGetText("https://www.tikwm.com/api/?url=$encoded&hd=1") ?: return null
+        val json = httpGetText("https://www.tikwm.com/api/?url=$encoded&hd=1", appUserAgent) ?: return null
         return try {
             val root = JSONObject(json)
             if (root.optInt("code", -1) != 0) return null
@@ -290,6 +562,7 @@ class DownloaderEngine(
 
             val videoOptions = buildList {
                 if (hdUrl != null) {
+                    if (hdSize > 0L) knownContentLengths[hdUrl] = hdSize
                     add(
                         FormatOption(
                             id = "tt_hd",
@@ -298,11 +571,13 @@ class DownloaderEngine(
                             subtitle = "MP4 · Doğrudan",
                             videoFormat = VideoFormat.MP4,
                             estimatedSizeBytes = hdSize,
-                            directMediaUrl = hdUrl
+                            directMediaUrl = hdUrl,
+                            directVideoLength = hdSize
                         )
                     )
                 }
                 if (sdUrl != null && sdUrl != hdUrl) {
+                    if (sdSize > 0L) knownContentLengths[sdUrl] = sdSize
                     add(
                         FormatOption(
                             id = "tt_sd",
@@ -311,11 +586,14 @@ class DownloaderEngine(
                             subtitle = "MP4 · Doğrudan",
                             videoFormat = VideoFormat.MP4,
                             estimatedSizeBytes = sdSize,
-                            directMediaUrl = sdUrl
+                            directMediaUrl = sdUrl,
+                            directVideoLength = sdSize
                         )
                     )
                 }
             }
+
+            videoOptions.firstOrNull()?.let { prewarmCdnUrlAsync(it.directMediaUrl, mobileUserAgent, cacheLength = hdSize <= 0L) }
 
             val audioOptions = buildList {
                 if (musicUrl != null) {
@@ -349,7 +627,7 @@ class DownloaderEngine(
         }
     }
 
-    private fun httpPostJson(urlStr: String, jsonBody: String): String? {
+    private fun httpPostJson(urlStr: String, jsonBody: String, userAgent: String = mobileUserAgent): String? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -358,11 +636,17 @@ class DownloaderEngine(
                 connectTimeout = 6_000
                 readTimeout = 8_000
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("User-Agent", mobileUserAgent)
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty("Accept-Encoding", "gzip")
             }
             conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
+                val stream = if (conn.contentEncoding.equals("gzip", ignoreCase = true)) {
+                    GZIPInputStream(conn.inputStream)
+                } else {
+                    conn.inputStream
+                }
+                stream.bufferedReader().use { it.readText() }
             } else {
                 null
             }
@@ -681,104 +965,125 @@ class DownloaderEngine(
     }
 
     /**
-     * X (Twitter) icin ozel cerezsiz cekici:
-     * 1) api.fxtwitter.com (birden fazla MP4 kalitesi + sure + kapak)
-     * 2) api.vxtwitter.com (yedek)
+     * X (Twitter) ultra-hizli onizleme:
+     * api.vxtwitter.com (~120-300ms) + api.fxtwitter.com (onbellekte ~67ms, coklu kalite)
+     * paralel yarisir; hangisi once gecerli video donerse aninda onu dondurur!
      */
     private fun fetchXFallback(
         originalUrl: String,
         preferredVideoFormat: VideoFormat
     ): MediaPreview? {
         val statusId = xStatusRegex.find(originalUrl)?.groupValues?.getOrNull(1) ?: return null
+        val completion = ExecutorCompletionService<MediaPreview?>(ioExecutor)
+        val f1 = completion.submit { fetchXViaVxTwitter(originalUrl, statusId) }
+        val f2 = completion.submit { fetchXViaFxTwitter(originalUrl, statusId) }
+        return try {
+            val first = completion.take().get()
+            if (first != null) {
+                first
+            } else {
+                completion.take().get()
+            }
+        } catch (_: Exception) {
+            try { f1.get(3, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                ?: try { f2.get(3, TimeUnit.SECONDS) } catch (_: Exception) { null }
+        }
+    }
 
-        // 1) fxtwitter: tum gercek MP4 kalitelerini listeler
-        val fxJson = httpGetText("https://api.fxtwitter.com/status/$statusId")
-        if (fxJson != null) {
-            try {
-                val tweet = JSONObject(fxJson).optJSONObject("tweet")
-                val videos = tweet?.optJSONObject("media")?.optJSONArray("videos")
-                val firstVid = if (videos != null && videos.length() > 0) videos.optJSONObject(0) else null
-                if (tweet != null && firstVid != null) {
-                    val author = tweet.optJSONObject("author")?.optString("screen_name")
-                        ?.takeIf { it.isNotBlank() }?.let { "@$it" }
-                        ?: tweet.optJSONObject("author")?.optString("name").orEmpty()
-                    val text = tweet.optString("text").trim().replace(Regex("\\s+"), " ").take(90)
-                    val title = text.ifBlank { "X Video ($statusId)" }
-                    val thumbUrl = firstVid.optString("thumbnail_url").takeIf { it.isNotBlank() }
-                    val durationSec = firstVid.optDouble("duration", 0.0).toLong()
+    private fun fetchXViaFxTwitter(originalUrl: String, statusId: String): MediaPreview? {
+        val fxJson = httpGetText("https://api.fxtwitter.com/status/$statusId", appUserAgent) ?: return null
+        return try {
+            val tweet = JSONObject(fxJson).optJSONObject("tweet")
+            val videos = tweet?.optJSONObject("media")?.optJSONArray("videos")
+            val firstVid = if (videos != null && videos.length() > 0) videos.optJSONObject(0) else null
+            if (tweet == null || firstVid == null) return null
 
-                    val formats = firstVid.optJSONArray("formats")
-                    val mp4Variants = mutableListOf<Pair<Int, String>>()
-                    if (formats != null) {
-                        for (i in 0 until formats.length()) {
-                            val f = formats.optJSONObject(i) ?: continue
-                            val container = f.optString("container", "")
-                            val u = f.optString("url", "")
-                            if (container.equals("mp4", ignoreCase = true) && u.startsWith("http", ignoreCase = true)) {
-                                mp4Variants += (f.optInt("bitrate", 0) to u)
-                            }
-                        }
-                    }
+            val author = tweet.optJSONObject("author")?.optString("screen_name")
+                ?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                ?: tweet.optJSONObject("author")?.optString("name").orEmpty()
+            val text = tweet.optString("text").trim().replace(Regex("\\s+"), " ").take(90)
+            val title = text.ifBlank { "X Video ($statusId)" }
+            val thumbUrl = firstVid.optString("thumbnail_url").takeIf { it.isNotBlank() }
+            val durationSec = firstVid.optDouble("duration", 0.0).toLong()
 
-                    val sorted = mp4Variants.sortedByDescending { it.first }.distinctBy { it.second }
-                    val videoOptions = if (sorted.isNotEmpty()) {
-                        val labels = listOf("En Yüksek (HD)", "Yüksek", "Orta", "Düşük")
-                        sorted.take(4).mapIndexed { idx, (bitrate, vUrl) ->
-                            val estBytes = if (bitrate > 0 && durationSec > 0L) (bitrate.toLong() * durationSec) / 8L else 0L
-                            val kbps = if (bitrate > 0) " · ${bitrate / 1000} kbps" else ""
-                            FormatOption(
-                                id = "x_mp4_$idx",
-                                isAudio = false,
-                                title = labels.getOrElse(idx) { "MP4 #${idx + 1}" },
-                                subtitle = "MP4$kbps",
-                                videoFormat = VideoFormat.MP4,
-                                estimatedSizeBytes = estBytes,
-                                directMediaUrl = vUrl
-                            )
-                        }
-                    } else {
-                        val fallbackUrl = firstVid.optString("url").takeIf { it.startsWith("http", ignoreCase = true) }
-                        if (fallbackUrl != null) {
-                            listOf(
-                                FormatOption("x_mp4_0", false, "Orijinal HD", "MP4 · Doğrudan", videoFormat = VideoFormat.MP4, directMediaUrl = fallbackUrl)
-                            )
-                        } else emptyList()
-                    }
-
-                    if (videoOptions.isNotEmpty()) {
-                        return MediaPreview(
-                            url = originalUrl,
-                            title = title,
-                            uploader = author,
-                            durationSeconds = durationSec,
-                            thumbnailUrl = thumbUrl,
-                            platform = PlatformType.X,
-                            videoOptions = videoOptions,
-                            audioOptions = defaultAudioOptions(directMediaUrl = videoOptions.first().directMediaUrl)
-                        )
+            val formats = firstVid.optJSONArray("formats")
+            val mp4Variants = mutableListOf<Pair<Int, String>>()
+            if (formats != null) {
+                for (i in 0 until formats.length()) {
+                    val f = formats.optJSONObject(i) ?: continue
+                    val container = f.optString("container", "")
+                    val u = f.optString("url", "")
+                    if (container.equals("mp4", ignoreCase = true) && u.startsWith("http", ignoreCase = true)) {
+                        mp4Variants += (f.optInt("bitrate", 0) to u)
                     }
                 }
-            } catch (_: Exception) {
             }
-        }
 
-        // 2) vxtwitter yedek
-        val jsonStr = httpGetText("https://api.vxtwitter.com/Twitter/status/$statusId") ?: return null
+            val sorted = mp4Variants.sortedByDescending { it.first }.distinctBy { it.second }
+            val videoOptions = if (sorted.isNotEmpty()) {
+                val labels = listOf("En Yüksek (HD)", "Yüksek", "Orta", "Düşük")
+                sorted.take(4).mapIndexed { idx, (bitrate, vUrl) ->
+                    val estBytes = if (bitrate > 0 && durationSec > 0L) (bitrate.toLong() * durationSec) / 8L else 0L
+                    val kbps = if (bitrate > 0) " · ${bitrate / 1000} kbps" else ""
+                    FormatOption(
+                        id = "x_mp4_$idx",
+                        isAudio = false,
+                        title = labels.getOrElse(idx) { "MP4 #${idx + 1}" },
+                        subtitle = "MP4$kbps",
+                        videoFormat = VideoFormat.MP4,
+                        estimatedSizeBytes = estBytes,
+                        directMediaUrl = vUrl,
+                        directUserAgent = appUserAgent
+                    )
+                }
+            } else {
+                val fallbackUrl = firstVid.optString("url").takeIf { it.startsWith("http", ignoreCase = true) }
+                if (fallbackUrl != null) {
+                    listOf(
+                        FormatOption("x_mp4_0", false, "Orijinal HD", "MP4 · Doğrudan", videoFormat = VideoFormat.MP4, directMediaUrl = fallbackUrl, directUserAgent = appUserAgent)
+                    )
+                } else emptyList()
+            }
+
+            if (videoOptions.isEmpty()) return null
+            prewarmCdnUrlAsync(videoOptions.first().directMediaUrl, appUserAgent, cacheLength = true)
+            MediaPreview(
+                url = originalUrl,
+                title = title,
+                uploader = author,
+                durationSeconds = durationSec,
+                thumbnailUrl = thumbUrl,
+                platform = PlatformType.X,
+                videoOptions = videoOptions,
+                audioOptions = defaultAudioOptions(directMediaUrl = videoOptions.first().directMediaUrl, directUserAgent = appUserAgent)
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchXViaVxTwitter(originalUrl: String, statusId: String): MediaPreview? {
+        val jsonStr = httpGetText("https://api.vxtwitter.com/Twitter/status/$statusId", appUserAgent) ?: return null
         return try {
             val root = JSONObject(jsonStr)
             val mediaArr = root.optJSONArray("media_extended") ?: return null
             var bestVideoUrl: String? = null
             var thumbUrl: String? = null
             var durationSec = 0L
+            var res = 0
 
             for (i in 0 until mediaArr.length()) {
                 val m = mediaArr.optJSONObject(i) ?: continue
                 val type = m.optString("type", "")
                 if (type == "video" || type == "gif") {
-                    bestVideoUrl = m.optString("url").takeIf { it.isNotBlank() }
+                    bestVideoUrl = m.optString("url").takeIf { it.startsWith("http", ignoreCase = true) }
                     thumbUrl = m.optString("thumbnail_url").takeIf { it.isNotBlank() }
                     val durMs = m.optLong("duration_millis", 0L)
                     if (durMs > 0L) durationSec = durMs / 1000L
+                    val sz = m.optJSONObject("size")
+                    if (sz != null) {
+                        res = parseTrueResolution("", sz.optInt("width", 0), sz.optInt("height", 0))
+                    }
                     if (bestVideoUrl != null) break
                 }
             }
@@ -788,19 +1093,13 @@ class DownloaderEngine(
                 ?: root.optString("user_name").orEmpty()
             val text = root.optString("text").trim().replace(Regex("\\s+"), " ").take(90)
             val title = text.ifBlank { "X Video ($statusId)" }
+            val qTitle = when {
+                res >= 1080 -> "En Yüksek (HD · ${res}p)"
+                res >= 720 -> "HD (${res}p)"
+                else -> "Orijinal HD"
+            }
 
-            val videoOptions = listOf(
-                FormatOption(
-                    id = "x_direct_hd",
-                    isAudio = false,
-                    title = "Orijinal HD",
-                    subtitle = "MP4 · Doğrudan",
-                    videoFormat = VideoFormat.MP4,
-                    directMediaUrl = bestVideoUrl
-                )
-            )
-            val audioOptions = defaultAudioOptions(directMediaUrl = bestVideoUrl)
-
+            prewarmCdnUrlAsync(bestVideoUrl, appUserAgent, cacheLength = true)
             MediaPreview(
                 url = originalUrl,
                 title = title,
@@ -808,27 +1107,44 @@ class DownloaderEngine(
                 durationSeconds = durationSec,
                 thumbnailUrl = thumbUrl,
                 platform = PlatformType.X,
-                videoOptions = videoOptions,
-                audioOptions = audioOptions
+                videoOptions = listOf(
+                    FormatOption(
+                        id = "x_direct_hd",
+                        isAudio = false,
+                        title = qTitle,
+                        subtitle = "MP4 · Doğrudan",
+                        videoHeight = res.takeIf { it >= 144 },
+                        videoFormat = VideoFormat.MP4,
+                        directMediaUrl = bestVideoUrl,
+                        directUserAgent = appUserAgent
+                    )
+                ),
+                audioOptions = defaultAudioOptions(directMediaUrl = bestVideoUrl, directUserAgent = appUserAgent)
             )
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun httpGetText(urlStr: String): String? {
+    private fun httpGetText(urlStr: String, userAgent: String = mobileUserAgent): String? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6_000
                 readTimeout = 8_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", mobileUserAgent)
+                setRequestProperty("User-Agent", userAgent)
                 setRequestProperty("Accept", "text/html,application/json,*/*")
+                setRequestProperty("Accept-Encoding", "gzip")
                 setRequestProperty("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8")
             }
             if (conn.responseCode in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
+                val stream = if (conn.contentEncoding.equals("gzip", ignoreCase = true)) {
+                    GZIPInputStream(conn.inputStream)
+                } else {
+                    conn.inputStream
+                }
+                stream.bufferedReader().use { it.readText() }
             } else {
                 null
             }
@@ -936,13 +1252,17 @@ class DownloaderEngine(
 
     fun defaultAudioOptions(
         bestAudioSize: Long = 0L,
-        directMediaUrl: String? = null
+        directMediaUrl: String? = null,
+        directAudioUrl: String? = null,
+        directAudioLength: Long = 0L,
+        directUserAgent: String? = null,
+        directAudioContainer: String? = null
     ): List<FormatOption> {
         return listOf(
-            FormatOption("a_mp3", true, "MP3", "En iyi ses kalitesi", audioFormat = AudioFormat.MP3, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl),
-            FormatOption("a_m4a", true, "M4A", "AAC yüksek uyumluluk", audioFormat = AudioFormat.M4A, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl),
-            FormatOption("a_opus", true, "OPUS", "Küçük boyut, net ses", audioFormat = AudioFormat.OPUS, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl),
-            FormatOption("a_flac", true, "FLAC", "Kayıpsız ses", audioFormat = AudioFormat.FLAC, estimatedSizeBytes = 0L, directMediaUrl = directMediaUrl)
+            FormatOption("a_mp3", true, "MP3", "En iyi ses kalitesi", audioFormat = AudioFormat.MP3, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl, directAudioUrl = directAudioUrl, directAudioLength = directAudioLength, directUserAgent = directUserAgent, directAudioContainer = directAudioContainer),
+            FormatOption("a_m4a", true, "M4A", "AAC yüksek uyumluluk", audioFormat = AudioFormat.M4A, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl, directAudioUrl = directAudioUrl, directAudioLength = directAudioLength, directUserAgent = directUserAgent, directAudioContainer = directAudioContainer),
+            FormatOption("a_opus", true, "OPUS", "Küçük boyut, net ses", audioFormat = AudioFormat.OPUS, estimatedSizeBytes = bestAudioSize, directMediaUrl = directMediaUrl, directAudioUrl = directAudioUrl, directAudioLength = directAudioLength, directUserAgent = directUserAgent, directAudioContainer = directAudioContainer),
+            FormatOption("a_flac", true, "FLAC", "Kayıpsız ses", audioFormat = AudioFormat.FLAC, estimatedSizeBytes = 0L, directMediaUrl = directMediaUrl, directAudioUrl = directAudioUrl, directAudioLength = directAudioLength, directUserAgent = directUserAgent, directAudioContainer = directAudioContainer)
         )
     }
 
@@ -986,15 +1306,89 @@ class DownloaderEngine(
         }
 
         try {
-            // Dogrudan MP4 veya TikTok MP3 URL'si hazirsa (IG / X / TikTok ozel indiricisi) yt-dlp acmadan direkt indir!
+            cancelledProcesses.remove(processId)
             val directUrl = selectedOption?.directMediaUrl
+
+            // 1. Instagram -> mevcut calisan yoluna DOKUNMA!
+            if (platform == PlatformType.INSTAGRAM) {
+                if (!directUrl.isNullOrBlank() && effectiveMode == DownloadMode.VIDEO) {
+                    val safeTitle = sanitizeFileName(knownTitle?.ifBlank { null } ?: "Instagram_medya")
+                    val outFile = File(workDir, "$safeTitle.mp4")
+                    downloadDirectHttp(directUrl, outFile, onProgress)
+                    return finalizeProducedFiles(
+                        files = listOf(outFile),
+                        originalUrl = url,
+                        platform = platform,
+                        effectiveMode = effectiveMode,
+                        formatLabel = formatLabel,
+                        subFolder = subFolder,
+                        knownTitle = knownTitle,
+                        onProgress = onProgress
+                    )
+                }
+            }
+
+            // 2. YouTube TURBO DOGRUDAN MOTOR (yt-dlp/Python acmadan paralel Range + ~20ms Android MediaMuxer!)
+            val canUseYtTurbo = platform == PlatformType.YOUTUBE &&
+                !settings.downloadPlaylist &&
+                settings.subtitleOption.code == null &&
+                settings.cookiesFileName.isNullOrBlank()
+
+            if (canUseYtTurbo) {
+                var ytOpt = selectedOption
+                var ytTitle = knownTitle
+                if (ytOpt == null || (ytOpt.directMediaUrl.isNullOrBlank() && ytOpt.directAudioUrl.isNullOrBlank())) {
+                    val quickPreview = fetchYouTubeFast(url, effectiveVideoFormat)
+                    if (quickPreview != null) {
+                        if (ytTitle.isNullOrBlank()) ytTitle = quickPreview.title
+                        ytOpt = pickBestMatchingOption(quickPreview, effectiveMode == DownloadMode.AUDIO, effectiveHeight, effectiveAudioFormat)
+                    }
+                }
+                if (ytOpt != null && (!ytOpt.directMediaUrl.isNullOrBlank() || !ytOpt.directAudioUrl.isNullOrBlank())) {
+                    try {
+                        val turboFile = downloadYouTubeTurbo(
+                            opt = ytOpt,
+                            workDir = workDir,
+                            knownTitle = ytTitle,
+                            effectiveMode = effectiveMode,
+                            effectiveVideoFormat = effectiveVideoFormat,
+                            effectiveAudioFormat = effectiveAudioFormat,
+                            processId = processId,
+                            onProgress = onProgress
+                        )
+                        if (turboFile != null && turboFile.exists() && turboFile.length() > 0L) {
+                            return finalizeProducedFiles(
+                                files = listOf(turboFile),
+                                originalUrl = url,
+                                platform = platform,
+                                effectiveMode = effectiveMode,
+                                formatLabel = formatLabel,
+                                subFolder = subFolder,
+                                knownTitle = ytTitle,
+                                onProgress = onProgress
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: InterruptedException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w("MedyaEngine", "YouTube Turbo yedek moda gecti: ${e.message}")
+                        workDir.listFiles()?.forEach { it.deleteRecursively() }
+                    }
+                }
+            }
+
+            // 3. X ve TikTok TURBO PARALEL HTTP MOTORU (8-12 paralel baglanti, yt-dlp acmadan!)
             val isDirectMp3Audio = !directUrl.isNullOrBlank() && effectiveMode == DownloadMode.AUDIO &&
                 selectedOption.id == "tt_mp3"
-            if (!directUrl.isNullOrBlank() && (effectiveMode == DownloadMode.VIDEO || isDirectMp3Audio)) {
+            if (platform != PlatformType.INSTAGRAM && !directUrl.isNullOrBlank() && (effectiveMode == DownloadMode.VIDEO || isDirectMp3Audio)) {
                 val safeTitle = sanitizeFileName(knownTitle?.ifBlank { null } ?: "${platform.folderName}_medya")
                 val fileExt = if (isDirectMp3Audio) "mp3" else "mp4"
                 val outFile = File(workDir, "$safeTitle.$fileExt")
-                downloadDirectHttp(directUrl, outFile, onProgress)
+                val ua = selectedOption?.directUserAgent ?: mobileUserAgent
+                val knownLen = selectedOption?.directVideoLength ?: 0L
+                downloadTurboHttp(directUrl, outFile, ua, knownLen, false, processId, onProgress)
                 return finalizeProducedFiles(
                     files = listOf(outFile),
                     originalUrl = url,
@@ -1007,7 +1401,7 @@ class DownloaderEngine(
                 )
             }
 
-            // yt-dlp ile indir (gerekirse directUrl'den ses cikar veya YouTube/IG/X fallback dene)
+            // 4. yt-dlp ile indir (yedek veya ses donusturme)
             val targetUrl = if (!directUrl.isNullOrBlank()) directUrl else url
             val firstError = executeYtDlpDownload(
                 targetUrl = targetUrl,
@@ -1278,6 +1672,469 @@ class DownloaderEngine(
         }
     }
 
+    // ==================== TURBO PARALEL RANGE & YOUTUBE NATIVE MEDIAMUXER MOTORU ====================
+
+    private data class ChunkRange(val start: Long, val end: Long)
+
+    private class SharedProgressState(
+        totalBytesInit: Long,
+        val onProgress: (DownloadProgress) -> Unit
+    ) {
+        val downloadedBytes = AtomicLong(0L)
+        val totalBytes = AtomicLong(totalBytesInit.coerceAtLeast(0L))
+        val startMs = System.currentTimeMillis()
+        val lastEmitMs = AtomicLong(0L)
+
+        fun reportAdded(delta: Long) {
+            val current = downloadedBytes.addAndGet(delta)
+            val now = System.currentTimeMillis()
+            val prev = lastEmitMs.get()
+            if (now - prev < 110L) return
+            if (!lastEmitMs.compareAndSet(prev, now)) return
+
+            val elapsedSec = ((now - startMs) / 1000.0).coerceAtLeast(0.05)
+            val bps = (current / elapsedSec).toLong()
+            val total = totalBytes.get()
+            val pct = if (total > 0L) ((current * 100f) / total).coerceIn(0f, 99f) else 0f
+            val etaSec = if (total > 0L && bps > 0L && total > current) (total - current) / bps else 0L
+            onProgress(
+                DownloadProgress(
+                    percent = pct,
+                    speedText = "${UrlUtils.formatBytes(bps)}/s",
+                    etaText = if (etaSec > 0L) UrlUtils.formatDuration(etaSec) else "",
+                    statusLine = "İndiriliyor..."
+                )
+            )
+        }
+    }
+
+    private fun pickBestMatchingOption(
+        preview: MediaPreview,
+        isAudio: Boolean,
+        heightLimit: Int?,
+        audioFormat: AudioFormat
+    ): FormatOption? {
+        if (isAudio) {
+            return preview.audioOptions.firstOrNull { it.audioFormat == audioFormat }
+                ?: preview.audioOptions.firstOrNull()
+        }
+        val videos = preview.videoOptions
+        if (videos.isEmpty()) return null
+        if (heightLimit != null) {
+            videos.firstOrNull { it.videoHeight == heightLimit }?.let { return it }
+            videos.firstOrNull { (it.videoHeight ?: Int.MAX_VALUE) <= heightLimit }?.let { return it }
+        }
+        return videos.first()
+    }
+
+    private fun downloadYouTubeTurbo(
+        opt: FormatOption,
+        workDir: File,
+        knownTitle: String?,
+        effectiveMode: DownloadMode,
+        effectiveVideoFormat: VideoFormat,
+        effectiveAudioFormat: AudioFormat,
+        processId: String,
+        onProgress: (DownloadProgress) -> Unit
+    ): File? {
+        val ua = opt.directUserAgent ?: ytIosUserAgent
+        val safeTitle = sanitizeFileName(knownTitle?.ifBlank { null } ?: "YouTube_Video")
+
+        // A) Sadece Ses: M4A dogrudan sifir donusturme (~0.3 sn!)
+        if (effectiveMode == DownloadMode.AUDIO) {
+            if (effectiveAudioFormat == AudioFormat.M4A &&
+                opt.directAudioContainer.equals("m4a", ignoreCase = true) &&
+                !opt.directAudioUrl.isNullOrBlank()
+            ) {
+                val outFile = File(workDir, "$safeTitle.m4a")
+                downloadTurboHttp(opt.directAudioUrl, outFile, ua, opt.directAudioLength, true, processId, onProgress)
+                return outFile
+            }
+            return null // MP3/OPUS/FLAC icin yt-dlp+ffmpeg kullan
+        }
+
+        // B) Video: MP4 formatinda native MediaMuxer ile ~20ms birlestirme!
+        if (effectiveVideoFormat != VideoFormat.MP4) return null
+        val vUrl = opt.directMediaUrl ?: return null
+
+        // Tek parca progressive akis ise muxing'e bile gerek yok
+        val aUrl = opt.directAudioUrl
+        if (aUrl.isNullOrBlank()) {
+            val outFile = File(workDir, "$safeTitle.mp4")
+            downloadTurboHttp(vUrl, outFile, ua, opt.directVideoLength, true, processId, onProgress)
+            return outFile
+        }
+
+        // MediaMuxer MP4 icin H.264/HEVC MP4 + AAC M4A destekler
+        if (!opt.directVideoContainer.equals("mp4", ignoreCase = true) ||
+            !opt.directAudioContainer.equals("m4a", ignoreCase = true)
+        ) {
+            return null
+        }
+
+        val vFile = File(workDir, "yt_v.mp4")
+        val aFile = File(workDir, "yt_a.m4a")
+        val outFile = File(workDir, "$safeTitle.mp4")
+
+        val shared = SharedProgressState(
+            totalBytesInit = opt.directVideoLength.coerceAtLeast(0L) + opt.directAudioLength.coerceAtLeast(0L),
+            onProgress = onProgress
+        )
+
+        val fVideo = ioExecutor.submit {
+            downloadTurboHttpCore(vUrl, vFile, ua, opt.directVideoLength, true, processId, shared)
+        }
+        val fAudio = ioExecutor.submit {
+            downloadTurboHttpCore(aUrl, aFile, ua, opt.directAudioLength, true, processId, shared)
+        }
+
+        try {
+            fVideo.get()
+            fAudio.get()
+        } catch (e: Exception) {
+            fVideo.cancel(true)
+            fAudio.cancel(true)
+            if (isProcessCancelled(processId)) throw CancellationException("İndirme iptal edildi.")
+            throw e
+        }
+
+        if (isProcessCancelled(processId)) throw CancellationException("İndirme iptal edildi.")
+        onProgress(DownloadProgress(98f, "", "", "Birleştiriliyor..."))
+        muxMp4WithMediaMuxer(vFile, aFile, outFile)
+        vFile.delete()
+        aFile.delete()
+        return outFile
+    }
+
+    private fun muxMp4WithMediaMuxer(videoFile: File, audioFile: File, outputFile: File) {
+        val vExtractor = MediaExtractor()
+        val aExtractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            vExtractor.setDataSource(videoFile.absolutePath)
+            aExtractor.setDataSource(audioFile.absolutePath)
+
+            var vSrcTrack = -1
+            for (i in 0 until vExtractor.trackCount) {
+                val fmt = vExtractor.getTrackFormat(i)
+                val mime = fmt.getString(android.media.MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    vSrcTrack = i
+                    break
+                }
+            }
+            var aSrcTrack = -1
+            for (i in 0 until aExtractor.trackCount) {
+                val fmt = aExtractor.getTrackFormat(i)
+                val mime = fmt.getString(android.media.MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    aSrcTrack = i
+                    break
+                }
+            }
+            if (vSrcTrack < 0 || aSrcTrack < 0) {
+                throw IOException("MediaMuxer track bulunamadı.")
+            }
+
+            vExtractor.selectTrack(vSrcTrack)
+            aExtractor.selectTrack(aSrcTrack)
+
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val vDstTrack = muxer.addTrack(vExtractor.getTrackFormat(vSrcTrack))
+            val aDstTrack = muxer.addTrack(aExtractor.getTrackFormat(aSrcTrack))
+            muxer.start()
+
+            val buffer = ByteBuffer.allocate(1024 * 1024)
+            val info = MediaCodec.BufferInfo()
+
+            fun copyTrack(extractor: MediaExtractor, dstTrack: Int) {
+                while (true) {
+                    val sampleSize = extractor.readSampleData(buffer, 0)
+                    if (sampleSize < 0) break
+                    info.offset = 0
+                    info.size = sampleSize
+                    info.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                    info.flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
+                    muxer.writeSampleData(dstTrack, buffer, info)
+                    extractor.advance()
+                }
+            }
+
+            copyTrack(vExtractor, vDstTrack)
+            copyTrack(aExtractor, aDstTrack)
+            muxer.stop()
+        } finally {
+            try { vExtractor.release() } catch (_: Exception) {}
+            try { aExtractor.release() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun parseContentRangeTotal(contentRange: String?): Long {
+        if (contentRange.isNullOrBlank()) return 0L
+        val slash = contentRange.lastIndexOf('/')
+        if (slash < 0 || slash >= contentRange.length - 1) return 0L
+        return contentRange.substring(slash + 1).trim().toLongOrNull() ?: 0L
+    }
+
+    private fun isProcessCancelled(processId: String): Boolean {
+        return cancelledProcesses.contains(processId) || Thread.currentThread().isInterrupted
+    }
+
+    private fun downloadTurboHttp(
+        mediaUrl: String,
+        targetFile: File,
+        userAgent: String,
+        knownLength: Long,
+        forceRange: Boolean,
+        processId: String,
+        onProgress: (DownloadProgress) -> Unit
+    ) {
+        val shared = SharedProgressState(knownLength, onProgress)
+        downloadTurboHttpCore(mediaUrl, targetFile, userAgent, knownLength, forceRange, processId, shared)
+    }
+
+    private fun downloadTurboHttpCore(
+        initialUrl: String,
+        targetFile: File,
+        userAgent: String,
+        knownLength: Long,
+        forceRange: Boolean,
+        processId: String,
+        progress: SharedProgressState
+    ) {
+        var url = initialUrl
+        // Ayni URL icin arka planda calisan on-isitma varsa cift istek yerine onu bekle
+        if (knownLength <= 0L && !knownContentLengths.containsKey(url)) {
+            val pending = prewarmTasks[url]
+            if (pending != null && !pending.isDone) {
+                try { pending.get(3_500, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
+            }
+        }
+        resolvedRedirectUrls[url]?.let { url = it }
+
+        var totalLen = knownLength
+        var supportsRange = totalLen > 0L
+
+        if (totalLen <= 0L) {
+            val cached = knownContentLengths[url] ?: 0L
+            if (cached > 0L) {
+                totalLen = cached
+                supportsRange = true
+            }
+        }
+
+        // Boyut bilinmiyorsa 1-byte Range=0-0 probu ile ogren (+ 302 yonlendirme yakala)
+        if (totalLen <= 0L) {
+            val origUrl = url
+            var probeConn: HttpURLConnection? = null
+            try {
+                probeConn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 10_000
+                    readTimeout = 10_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Range", "bytes=0-0")
+                }
+                val code = probeConn.responseCode
+                val finalUrl = probeConn.url?.toString()
+                if (!finalUrl.isNullOrBlank() && finalUrl != origUrl) {
+                    url = finalUrl
+                    resolvedRedirectUrls[origUrl] = url
+                }
+                if (code == 206) {
+                    totalLen = parseContentRangeTotal(probeConn.getHeaderField("Content-Range"))
+                    supportsRange = totalLen > 0L
+                    if (supportsRange) {
+                        knownContentLengths[origUrl] = totalLen
+                        knownContentLengths[url] = totalLen
+                    }
+                } else {
+                    totalLen = probeConn.contentLengthLong
+                    supportsRange = false
+                }
+                try { probeConn.inputStream.use { it.read(ByteArray(16)) } } catch (_: Exception) {}
+            } finally {
+                probeConn?.disconnect()
+            }
+            if (totalLen > 0L && progress.totalBytes.get() == 0L) {
+                progress.totalBytes.set(totalLen)
+            }
+        }
+
+        if (isProcessCancelled(processId)) throw CancellationException("İndirme iptal edildi.")
+
+        if (!supportsRange || totalLen <= 0L) {
+            downloadSingleStreamFast(url, targetFile, userAgent, processId, progress)
+            return
+        }
+
+        val workers: Int
+        val chunkSize: Long
+        when {
+            totalLen <= 256L * 1024L -> {
+                workers = if (forceRange) 2 else 1
+                chunkSize = (totalLen + workers - 1L) / workers
+            }
+            totalLen <= 1024L * 1024L -> {
+                workers = 4
+                chunkSize = maxOf(128L * 1024L, (totalLen + workers - 1L) / workers)
+            }
+            totalLen <= 5L * 1024L * 1024L -> {
+                workers = 8
+                chunkSize = maxOf(256L * 1024L, (totalLen + workers - 1L) / workers)
+            }
+            totalLen <= 20L * 1024L * 1024L -> {
+                workers = 10
+                chunkSize = maxOf(512L * 1024L, (totalLen + workers - 1L) / workers)
+            }
+            else -> {
+                workers = 10
+                chunkSize = 2L * 1024L * 1024L
+            }
+        }
+
+        val queue = ConcurrentLinkedQueue<ChunkRange>()
+        var offset = 0L
+        while (offset < totalLen) {
+            val end = minOf(totalLen - 1L, offset + chunkSize - 1L)
+            queue.add(ChunkRange(offset, end))
+            offset += chunkSize
+        }
+
+        RandomAccessFile(targetFile, "rw").use { it.setLength(totalLen) }
+
+        val activeWorkers = minOf(workers, queue.size)
+        val finalTargetUrl = url
+        val futures = List(activeWorkers) {
+            ioExecutor.submit {
+                val buffer = ByteArray(128 * 1024)
+                RandomAccessFile(targetFile, "rw").use { raf ->
+                    while (true) {
+                        if (isProcessCancelled(processId)) throw InterruptedException()
+                        val chunk = queue.poll() ?: break
+                        downloadChunkWithRetry(finalTargetUrl, userAgent, chunk.start, chunk.end, raf, buffer, processId, progress)
+                    }
+                }
+            }
+        }
+
+        try {
+            for (f in futures) f.get()
+        } catch (e: Exception) {
+            futures.forEach { it.cancel(true) }
+            if (isProcessCancelled(processId)) throw CancellationException("İndirme iptal edildi.")
+            throw e
+        }
+
+        if (targetFile.length() <= 0L) {
+            throw RuntimeException("İndirilen dosya boş.")
+        }
+    }
+
+    private fun downloadChunkWithRetry(
+        url: String,
+        userAgent: String,
+        start: Long,
+        end: Long,
+        raf: RandomAccessFile,
+        buffer: ByteArray,
+        processId: String,
+        progress: SharedProgressState
+    ) {
+        val expected = (end - start) + 1L
+        var lastEx: Exception? = null
+        for (attempt in 0 until 3) {
+            if (isProcessCancelled(processId)) throw InterruptedException()
+            var written = 0L
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 20_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("Range", "bytes=$start-$end")
+                }
+                val code = conn.responseCode
+                if (code != 206 && start > 0L) {
+                    throw IOException("Range reddedildi (HTTP $code)")
+                }
+                if (code !in 200..299) {
+                    throw IOException("HTTP $code")
+                }
+                raf.seek(start)
+                conn.inputStream.use { input ->
+                    while (written < expected) {
+                        if (isProcessCancelled(processId)) throw InterruptedException()
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        val toWrite = minOf(read.toLong(), expected - written).toInt()
+                        if (toWrite > 0) {
+                            raf.write(buffer, 0, toWrite)
+                            written += toWrite
+                            progress.reportAdded(toWrite.toLong())
+                        }
+                    }
+                }
+                if (written >= expected) return
+                lastEx = IOException("Eksik parça ($written/$expected)")
+            } catch (e: InterruptedException) {
+                throw e
+            } catch (e: Exception) {
+                if (isProcessCancelled(processId)) throw InterruptedException()
+                if (written > 0L) progress.reportAdded(-written)
+                lastEx = e
+                Thread.sleep(120L * (attempt + 1))
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        throw lastEx ?: IOException("Parça indirilemedi.")
+    }
+
+    private fun downloadSingleStreamFast(
+        url: String,
+        targetFile: File,
+        userAgent: String,
+        processId: String,
+        progress: SharedProgressState
+    ) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", userAgent)
+            }
+            if (conn.responseCode !in 200..299) {
+                throw RuntimeException("Medya sunucusu yanıt vermedi (HTTP ${conn.responseCode}).")
+            }
+            if (conn.contentLengthLong > 0L && progress.totalBytes.get() == 0L) {
+                progress.totalBytes.set(conn.contentLengthLong)
+            }
+            conn.inputStream.use { input ->
+                targetFile.outputStream().use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    while (true) {
+                        if (isProcessCancelled(processId)) throw InterruptedException()
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        progress.reportAdded(read.toLong())
+                    }
+                }
+            }
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     private fun downloadDirectHttp(
         mediaUrl: String,
         targetFile: File,
@@ -1381,6 +2238,7 @@ class DownloaderEngine(
     }
 
     fun cancel(processId: String) {
+        cancelledProcesses.add(processId)
         try {
             YoutubeDL.getInstance().destroyProcessById(processId)
         } catch (_: Exception) {
